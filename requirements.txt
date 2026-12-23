@@ -1,0 +1,2 @@
+# Zero extra Python dependencies required.
+# Uses only Python standard library and ComfyUI's built-in aiohttp.

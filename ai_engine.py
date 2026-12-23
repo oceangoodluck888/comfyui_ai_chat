@@ -1,0 +1,2142 @@
+import asyncio
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+import uuid
+
+import aiohttp
+
+from .config_store import resolve_relay_base_url
+
+MIN_DECODE_MS = 500
+
+COMFY_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "list_comfy_models",
+            "description": "查询 ComfyUI 本地已安装的 Checkpoint、LoRA、VAE、ControlNet、UNet/Diffusion、CLIP、放大模型列表。搭建或修改工作流前建议先调用。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "category": {
+                        "type": "string",
+                        "description": "可选：checkpoints / loras / vae / controlnet / diffusion_models / clip / upscale_models，留空返回全部摘要",
+                    }
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_node_types",
+            "description": "按关键词搜索当前 ComfyUI（含所有已安装自定义插件）支持的节点类名（class_type）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "keyword": {"type": "string", "description": "搜索关键词，如 KSampler、ControlNet、GGUF、Wan、Flux、RMBG"},
+                },
+                "required": ["keyword"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_node_info",
+            "description": "获取指定节点 class_type 的完整输入端口、参数选项和输出端口定义，确保连线和参数名 100% 准确。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "class_type": {"type": "string", "description": "节点类名，例如 KSampler、CheckpointLoaderSimple"},
+                },
+                "required": ["class_type"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_graph_summary",
+            "description": "读取当前 ComfyUI 原生画布上所有节点 ID、类型、参数值和连线关系。",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "load_template_workflow",
+            "description": "在当前原生画布上快速搭建一套标准工作流模板（会清空旧画布）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "template": {"type": "string", "enum": ["txt2img", "txt2img_lora", "img2img"]},
+                    "ckpt_name": {"type": "string", "description": "主模型文件名"},
+                    "lora_name": {"type": "string", "description": "LoRA 文件名（仅 txt2img_lora）"},
+                    "positive": {"type": "string", "description": "正向提示词"},
+                    "negative": {"type": "string", "description": "负向提示词"},
+                    "width": {"type": "integer"},
+                    "height": {"type": "integer"},
+                    "steps": {"type": "integer"},
+                    "cfg": {"type": "number"},
+                },
+                "required": ["template"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "add_node",
+            "description": "在 ComfyUI 原生画布上创建一个新节点并可选设置参数值。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "class_type": {"type": "string", "description": "ComfyUI 节点类名"},
+                    "title": {"type": "string", "description": "可选中文或自定义标题"},
+                    "widgets": {"type": "object", "description": "按参数名设置的控件值字典，例如 {\"steps\": 25, \"cfg\": 7}"},
+                    "x": {"type": "number", "description": "可选画布 X 坐标"},
+                    "y": {"type": "number", "description": "可选画布 Y 坐标"},
+                },
+                "required": ["class_type"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "update_node",
+            "description": "修改原生画布上指定节点的参数值或标题。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "node_id": {"type": "integer", "description": "节点 ID"},
+                    "title": {"type": "string"},
+                    "widgets": {"type": "object", "description": "要修改的参数键值对"},
+                },
+                "required": ["node_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "connect_nodes",
+            "description": "在原生画布上连接两个节点的输出端口和输入端口。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "from_node": {"type": "integer", "description": "源节点 ID"},
+                    "from_slot": {"type": "integer", "description": "源输出槽位索引（从 0 开始，也可传输出名）"},
+                    "to_node": {"type": "integer", "description": "目标节点 ID"},
+                    "to_input": {"type": "string", "description": "目标输入端口名称（如 model、positive、latent_image）或槽位索引"},
+                },
+                "required": ["from_node", "to_node", "to_input"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "remove_node",
+            "description": "从原生画布删除指定节点。",
+            "parameters": {
+                "type": "object",
+                "properties": {"node_id": {"type": "integer"}},
+                "required": ["node_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "clear_canvas",
+            "description": "清空当前原生画布上的所有节点。",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "queue_prompt",
+            "description": "提交当前 ComfyUI 原生画布的工作流到队列开始生图。",
+            "parameters": {
+                "type": "object",
+                "properties": {"reason": {"type": "string"}},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "interrupt_execution",
+            "description": "中断当前正在执行的 ComfyUI 任务。",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+]
+
+TOOL_LABELS = {
+    "list_comfy_models": "扫描本地 ComfyUI 模型",
+    "search_node_types": "检索已安装节点类型",
+    "get_node_info": "查询节点端口与参数定义",
+    "get_graph_summary": "读取原生画布节点结构",
+    "load_template_workflow": "在画布搭建标准工作流",
+    "add_node": "在画布添加节点",
+    "update_node": "修改画布节点参数",
+    "connect_nodes": "连接画布节点管线",
+    "remove_node": "删除画布节点",
+    "clear_canvas": "清空原生画布",
+    "queue_prompt": "提交 ComfyUI 生图队列",
+    "interrupt_execution": "中断当前 ComfyUI 任务",
+}
+
+BACKEND_ONLY_TOOLS = {"list_comfy_models", "search_node_types", "get_node_info"}
+
+
+def build_system_prompt(is_cli_mode=False, graph_snapshot=None):
+    lines = [
+        "你是 ComfyUI 原生工作流 AI 助手，直接运行在用户本地 ComfyUI 画布右侧。",
+        "你可以直接查看、搭建、修改、连接和运行用户当前原生 ComfyUI 画布中的任意节点（含所有已安装的自定义插件节点）。",
+        "工作原则：",
+        "1. 搭建或修改工作流前，先调用 list_comfy_models 确认本地真实存在的模型文件名，不确定自定义节点端口时调用 search_node_types / get_node_info。",
+        "2. 优先直接修改现有画布节点（update_node / add_node / connect_nodes），让用户肉眼在原生画布上看到实时变化。",
+        "3. 当用户明确要求生成、出图或运行时，调用 queue_prompt 提交执行。",
+        "4. 使用简洁清晰的简体中文回复，说明对画布做了哪些改动与关键参数（提到节点时使用 #ID 方便用户点击直达画布节点）。",
+    ]
+
+    if graph_snapshot:
+        try:
+            snap_text = json.dumps(graph_snapshot, ensure_ascii=False)
+            if len(snap_text) > 5000:
+                snap_text = snap_text[:5000] + "...(已截断)"
+            lines.append("")
+            lines.append(f"【当前原生画布快照】\n{snap_text}")
+        except Exception:
+            pass
+
+    if is_cli_mode:
+        lines.extend(
+            [
+                "",
+                "【本地订阅 CLI 工具调用协议（务必严格遵守）】",
+                "1. 严禁调用你自身 CLI 内置的任何系统/终端/文件工具（例如 run_command、read_file、write_file、list_dir、manage_task 等）！",
+                "2. 所有查模型、查节点、改画布、连线、提交生图等操作，必须且只能通过下面定义的 <tool_call> 文本标签交给 ComfyUI 插件执行。",
+                "3. 需要调用工具时，直接输出 1~4 个如下格式的标签块（不要放进 markdown 代码块内），输出后立刻结束本轮等待 <tool_result>：",
+                '<tool_call>{"name": "工具名", "arguments": {参数对象}}</tool_call>',
+                "4. 所有操作完成后，直接输出面向用户的最终简体中文回复（不要包含 <tool_call>）。",
+                "可用工具清单：",
+            ]
+        )
+        for t in COMFY_TOOLS:
+            fn = t["function"]
+            props = fn.get("parameters", {}).get("properties", {})
+            lines.append(f"- {fn['name']}: {fn['description']} 参数: {json.dumps(props, ensure_ascii=False)}")
+
+    return "\n".join(lines)
+
+
+def parse_cli_tool_calls(text):
+    calls = []
+    for match in re.finditer(r"<tool_call>\s*([\s\S]*?)\s*</tool_call>", text or "", flags=re.IGNORECASE):
+        try:
+            parsed = json.loads(match.group(1))
+            if isinstance(parsed, dict) and parsed.get("name"):
+                args = parsed.get("arguments")
+                calls.append(
+                    {
+                        "id": f"cli_{int(time.time()*1000)}_{len(calls)}",
+                        "name": str(parsed["name"]),
+                        "arguments": args if isinstance(args, dict) else {},
+                    }
+                )
+        except Exception:
+            continue
+    return calls
+
+
+def extract_reasoning(raw_content, explicit_reasoning=""):
+    text = str(raw_content or "")
+    thoughts = []
+    if explicit_reasoning and str(explicit_reasoning).strip():
+        thoughts.append(str(explicit_reasoning).strip())
+
+    def _collect(m):
+        inner = (m.group(1) or "").strip()
+        if inner:
+            thoughts.append(inner)
+        return ""
+
+    text = re.sub(r"<(?:think|thinking)>([\s\S]*?)</(?:think|thinking)>", _collect, text, flags=re.IGNORECASE)
+    return "\n\n".join(thoughts).strip(), text.strip()
+
+
+def merge_intervals(intervals):
+    if not intervals:
+        return 0
+    sorted_iv = sorted((min(a, b), max(a, b)) for a, b in intervals if b > a)
+    if not sorted_iv:
+        return 0
+    merged = [list(sorted_iv[0])]
+    for start, end in sorted_iv[1:]:
+        if start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    return sum(e - s for s, e in merged)
+
+
+class TurnMetricsTracker:
+    def __init__(self, context_limit=200000, model="", effort="medium", protocol=""):
+        self.turn_start_ms = int(time.time() * 1000)
+        self.first_token_ms = None
+        self.decode_intervals = []
+        self._active_decode_start = None
+        self.input_tokens = 0
+        self.output_tokens = 0
+        self.thinking_tokens = 0
+        self.cache_read_tokens = 0
+        self.estimated_output_chars = 0
+        self.context_limit = int(context_limit or 200000)
+        self.model = model
+        self.effort = effort
+        self.protocol = protocol
+
+    def start_decode(self):
+        now = int(time.time() * 1000)
+        if self._active_decode_start is None:
+            self._active_decode_start = now
+
+    def mark_token(self, text_len=0):
+        now = int(time.time() * 1000)
+        if self.first_token_ms is None:
+            self.first_token_ms = now
+        if self._active_decode_start is None:
+            self._active_decode_start = now
+        if text_len > 0:
+            self.estimated_output_chars += text_len
+
+    def end_decode(self):
+        now = int(time.time() * 1000)
+        if self._active_decode_start is not None:
+            self.decode_intervals.append((self._active_decode_start, now))
+            self._active_decode_start = None
+
+    def add_usage(self, usage):
+        if not isinstance(usage, dict):
+            return
+        in_tok = int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0)
+        out_tok = int(usage.get("output_tokens") or usage.get("completion_tokens") or 0)
+        think_tok = int(usage.get("thinking_tokens") or usage.get("reasoning_tokens") or 0)
+        cache_tok = int(
+            usage.get("cache_read_tokens")
+            or usage.get("cache_read_input_tokens")
+            or (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+            or 0
+        )
+        if in_tok > 0:
+            self.input_tokens = max(self.input_tokens, in_tok)
+        if out_tok > 0:
+            self.output_tokens += out_tok
+        if think_tok > 0:
+            self.thinking_tokens += think_tok
+        if cache_tok > 0:
+            self.cache_read_tokens = max(self.cache_read_tokens, cache_tok)
+
+    def current_live_speed(self):
+        now = int(time.time() * 1000)
+        ivs = list(self.decode_intervals)
+        if self._active_decode_start is not None:
+            ivs.append((self._active_decode_start, now))
+        decode_ms = merge_intervals(ivs)
+        if decode_ms < MIN_DECODE_MS:
+            return None
+        est_tok = self.output_tokens + self.thinking_tokens
+        if est_tok <= 0 and self.estimated_output_chars > 0:
+            est_tok = max(1, int(self.estimated_output_chars / 2.6))
+        if est_tok <= 0:
+            return None
+        return max(1, round(est_tok / (decode_ms / 1000.0)))
+
+    def finalize(self, fallback_prompt_chars=0):
+        self.end_decode()
+        now = int(time.time() * 1000)
+        elapsed_ms = max(1, now - self.turn_start_ms)
+        decode_ms = merge_intervals(self.decode_intervals)
+        ttft_ms = (self.first_token_ms - self.turn_start_ms) if self.first_token_ms else None
+
+        effective_out = self.output_tokens + self.thinking_tokens
+        estimated = False
+        if effective_out <= 0 and self.estimated_output_chars > 0:
+            effective_out = max(1, int(self.estimated_output_chars / 2.6))
+            estimated = True
+
+        tok_per_sec = None
+        if decode_ms >= MIN_DECODE_MS and effective_out > 0:
+            tok_per_sec = max(1, round(effective_out / (decode_ms / 1000.0)))
+
+        context_used = self.input_tokens + effective_out
+        if context_used <= 0 and fallback_prompt_chars > 0:
+            context_used = max(1, int((fallback_prompt_chars + self.estimated_output_chars) / 2.8))
+
+        context_pct = min(100, max(1, round((context_used / max(1, self.context_limit)) * 100))) if context_used > 0 else 0
+        cache_hit_rate = (
+            round((self.cache_read_tokens / max(1, self.input_tokens + self.cache_read_tokens)) * 100)
+            if self.cache_read_tokens > 0
+            else None
+        )
+
+        return {
+            "elapsedMs": elapsed_ms,
+            "decodeMs": decode_ms,
+            "ttftMs": ttft_ms,
+            "tokPerSec": tok_per_sec,
+            "inputTokens": self.input_tokens,
+            "outputTokens": self.output_tokens or (effective_out if estimated else 0),
+            "thinkingTokens": self.thinking_tokens,
+            "cacheReadTokens": self.cache_read_tokens,
+            "cacheHitRate": cache_hit_rate,
+            "contextUsedTokens": context_used,
+            "contextLimitTokens": self.context_limit,
+            "contextPercent": context_pct,
+            "estimated": estimated,
+            "model": self.model,
+            "effort": self.effort,
+            "protocol": self.protocol,
+        }
+
+
+def kill_process_tree(proc):
+    if not proc or proc.pid is None:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.Popen(
+                ["taskkill", "/pid", str(proc.pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            return
+        except Exception:
+            pass
+    try:
+        proc.terminate()
+    except Exception:
+        pass
+
+
+def resolve_executable(cmd):
+    found = shutil.which(cmd)
+    if found:
+        return found
+    return cmd
+
+
+def build_subprocess_env(proxy_url=""):
+    env = os.environ.copy()
+    env.pop("AGY_ACP_FORCE_FILE_STORAGE", None)
+    proxy = (proxy_url or "").strip()
+    if proxy:
+        env["HTTPS_PROXY"] = proxy
+        env["HTTP_PROXY"] = proxy
+        env["ALL_PROXY"] = proxy
+        existing_no = env.get("NO_PROXY") or env.get("no_proxy") or ""
+        parts = [p.strip() for p in existing_no.split(",") if p.strip()]
+        for local_host in ("localhost", "127.0.0.1", "::1"):
+            if local_host not in parts:
+                parts.append(local_host)
+        env["NO_PROXY"] = ",".join(parts)
+    return env
+
+
+async def spawn_cli_subprocess(cmd, args, cwd=None, proxy_url=""):
+    exe = resolve_executable(cmd)
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    env = build_subprocess_env(proxy_url)
+    if os.name == "nt" and exe.lower().endswith((".cmd", ".bat")):
+        return await asyncio.create_subprocess_exec(
+            "cmd.exe",
+            "/c",
+            exe,
+            *args,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            cwd=cwd or tempfile.gettempdir(),
+            env=env,
+            creationflags=creationflags,
+        )
+    return await asyncio.create_subprocess_exec(
+        exe,
+        *args,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        cwd=cwd or tempfile.gettempdir(),
+        env=env,
+        creationflags=creationflags,
+    )
+
+
+def detect_local_clis():
+    candidates = ["agy", "codex", "claude", "gemini"]
+    clis = {}
+    for c in candidates:
+        p = shutil.which(c)
+        clis[c] = {"available": bool(p), "path": p}
+    return {"platform": os.name, "clis": clis}
+
+
+def execute_backend_comfy_tool(name, args):
+    try:
+        import folder_paths
+        import nodes as comfy_nodes
+    except Exception as e:
+        return {"ok": False, "error": f"无法访问 ComfyUI 内部模块: {e}"}
+
+    if name == "list_comfy_models":
+        cat = (args.get("category") or "").strip()
+        categories = (
+            [cat]
+            if cat
+            else ["checkpoints", "loras", "vae", "controlnet", "diffusion_models", "unet", "clip", "upscale_models"]
+        )
+        out = {}
+        for c in categories:
+            try:
+                items = list(folder_paths.get_filename_list(c))
+                if items:
+                    out[c] = items[:80]
+            except Exception:
+                continue
+        return {"ok": True, "models": out}
+
+    if name == "search_node_types":
+        kw = (args.get("keyword") or "").strip().lower()
+        mappings = getattr(comfy_nodes, "NODE_CLASS_MAPPINGS", {})
+        display = getattr(comfy_nodes, "NODE_DISPLAY_NAME_MAPPINGS", {})
+        matches = []
+        for cls_name in mappings.keys():
+            disp = str(display.get(cls_name, ""))
+            if not kw or kw in cls_name.lower() or kw in disp.lower():
+                matches.append({"class_type": cls_name, "display_name": disp or cls_name})
+                if len(matches) >= 40:
+                    break
+        return {"ok": True, "count": len(matches), "nodes": matches}
+
+    if name == "get_node_info":
+        cls_name = (args.get("class_type") or "").strip()
+        mappings = getattr(comfy_nodes, "NODE_CLASS_MAPPINGS", {})
+        cls = mappings.get(cls_name)
+        if not cls:
+            return {"ok": False, "error": f"未找到节点类型: {cls_name}"}
+        try:
+            raw_inputs = cls.INPUT_TYPES() if hasattr(cls, "INPUT_TYPES") else {}
+
+            def _trim_inputs(section):
+                res = {}
+                if not isinstance(section, dict):
+                    return res
+                for k, v in section.items():
+                    if isinstance(v, (list, tuple)) and len(v) > 0:
+                        first = v[0]
+                        if isinstance(first, list):
+                            res[k] = {"type": "COMBO", "options_sample": first[:15], "total_options": len(first)}
+                        else:
+                            meta = v[1] if len(v) > 1 and isinstance(v[1], dict) else {}
+                            res[k] = {"type": str(first), "meta": meta}
+                    else:
+                        res[k] = str(v)
+                return res
+
+            return {
+                "ok": True,
+                "class_type": cls_name,
+                "required": _trim_inputs(raw_inputs.get("required", {})),
+                "optional": _trim_inputs(raw_inputs.get("optional", {})),
+                "return_types": list(getattr(cls, "RETURN_TYPES", ())),
+                "return_names": list(getattr(cls, "RETURN_NAMES", ())),
+            }
+        except Exception as e:
+            return {"ok": False, "error": f"读取节点定义失败: {e}"}
+
+    return {"ok": False, "error": f"未知后端工具: {name}"}
+
+
+def _extract_acp_text(obj):
+    if not obj:
+        return ""
+    if isinstance(obj, str):
+        return obj
+    if isinstance(obj, list):
+        return "".join(_extract_acp_text(i) for i in obj)
+    if isinstance(obj, dict):
+        if isinstance(obj.get("text"), str):
+            return obj["text"]
+        if "content" in obj:
+            return _extract_acp_text(obj["content"])
+        if isinstance(obj.get("delta"), str):
+            return obj["delta"]
+    return ""
+
+
+class AgyAcpSession:
+    """Official `agy acp` JSON-RPC 2.0 over stdio session."""
+
+    def __init__(self, sub_cfg, config_key, effort="medium", proxy_url="", on_exit=None, on_catalog=None):
+        self.sub_cfg = sub_cfg
+        self.config_key = config_key
+        self.effort = effort or "medium"
+        self.proxy_url = proxy_url
+        self.on_exit = on_exit
+        self.on_catalog = on_catalog
+        self.cmd = (sub_cfg.get("command") or "agy").strip()
+        self.model = (sub_cfg.get("model") or "").strip()
+        self.synced_message_count = 0
+        self.alive = False
+        self.proc = None
+        self.reader_task = None
+        self.stderr_task = None
+        self.idle_task = None
+        self.stderr_buf = ""
+        self._next_id = 1
+        self._rpc_waiters = {}
+        self.acp_session_id = None
+        self.config_options = []
+        self.active_turn = None
+        self._lock = asyncio.Lock()
+
+    async def start(self):
+        extra = [x for x in (self.sub_cfg.get("extraArgs") or "").strip().split() if x]
+        args = ["acp"] + extra
+        self.proc = await spawn_cli_subprocess(self.cmd, args, cwd=tempfile.gettempdir(), proxy_url=self.proxy_url)
+        self.alive = True
+        self.reader_task = asyncio.create_task(self._read_stdout_loop())
+        self.stderr_task = asyncio.create_task(self._read_stderr_loop())
+
+        init_res = await self._rpc_call(
+            "initialize",
+            {
+                "protocolVersion": 1,
+                "clientCapabilities": {},
+                "clientInfo": {"name": "comfyui-ai-chat", "version": "1.0.0"},
+            },
+            timeout=20.0,
+        )
+
+        try:
+            sess_res = await self._rpc_call(
+                "session/new",
+                {"cwd": tempfile.gettempdir(), "mcpServers": []},
+                timeout=20.0,
+            )
+        except RuntimeError as e:
+            if "-32000" in str(e) and isinstance(init_res, dict) and init_res.get("authMethods"):
+                first_auth = init_res["authMethods"][0]
+                method_id = first_auth.get("id") if isinstance(first_auth, dict) else str(first_auth)
+                await self._rpc_call("authenticate", {"methodId": method_id}, timeout=20.0)
+                sess_res = await self._rpc_call(
+                    "session/new",
+                    {"cwd": tempfile.gettempdir(), "mcpServers": []},
+                    timeout=20.0,
+                )
+            else:
+                raise
+
+        if not isinstance(sess_res, dict) or not sess_res.get("sessionId"):
+            raise RuntimeError("AGY ACP 未返回有效的 sessionId")
+
+        self.acp_session_id = str(sess_res["sessionId"])
+        self.config_options = sess_res.get("configOptions") or []
+        if callable(self.on_catalog) and self.config_options:
+            self.on_catalog(self.config_options)
+
+        await self._apply_config_options()
+        self._touch_idle()
+
+    async def _apply_config_options(self):
+        if not self.acp_session_id or not self.config_options:
+            return
+        for opt in self.config_options:
+            if not isinstance(opt, dict):
+                continue
+            cid = str(opt.get("id") or "")
+            cat = str(opt.get("category") or cid).lower()
+            if self.model and ("model" in cat):
+                try:
+                    await self._rpc_call(
+                        "session/set_config_option",
+                        {"sessionId": self.acp_session_id, "configId": cid, "value": self.model},
+                        timeout=8.0,
+                    )
+                except Exception:
+                    pass
+            elif self.effort and any(k in cat for k in ("thought", "think", "effort", "reason")):
+                target = self.effort.lower()
+                opts = opt.get("options") or []
+                matched_val = None
+                for item in opts:
+                    val = str(item.get("value") if isinstance(item, dict) else item)
+                    if val.lower() == target or target in val.lower():
+                        matched_val = val
+                        break
+                if matched_val:
+                    try:
+                        await self._rpc_call(
+                            "session/set_config_option",
+                            {"sessionId": self.acp_session_id, "configId": cid, "value": matched_val},
+                            timeout=8.0,
+                        )
+                    except Exception:
+                        pass
+
+    def _touch_idle(self):
+        if self.idle_task and not self.idle_task.done():
+            self.idle_task.cancel()
+
+        async def _idle_watchdog():
+            try:
+                await asyncio.sleep(600)
+                if not self.active_turn:
+                    await self.close()
+            except asyncio.CancelledError:
+                pass
+
+        self.idle_task = asyncio.create_task(_idle_watchdog())
+
+    async def _write_json(self, obj):
+        if not self.proc or not self.proc.stdin or self.proc.stdin.is_closing():
+            raise RuntimeError("AGY ACP 进程标准输入已关闭")
+        line = json.dumps(obj, ensure_ascii=False) + "\n"
+        self.proc.stdin.write(line.encode("utf-8"))
+        await self.proc.stdin.drain()
+
+    async def _rpc_call(self, method, params, timeout=30.0):
+        req_id = self._next_id
+        self._next_id += 1
+        loop = asyncio.get_running_loop()
+        fut = loop.create_future()
+        self._rpc_waiters[req_id] = fut
+        await self._write_json({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
+        try:
+            return await asyncio.wait_for(fut, timeout=timeout)
+        except asyncio.TimeoutError:
+            self._rpc_waiters.pop(req_id, None)
+            raise RuntimeError(f"AGY ACP 请求超时 ({method})")
+
+    async def _read_stderr_loop(self):
+        try:
+            while self.proc and self.proc.stderr:
+                chunk = await self.proc.stderr.read(2048)
+                if not chunk:
+                    break
+                self.stderr_buf += chunk.decode("utf-8", errors="replace")
+                if len(self.stderr_buf) > 4000:
+                    self.stderr_buf = self.stderr_buf[-2000:]
+        except Exception:
+            pass
+
+    async def _read_stdout_loop(self):
+        try:
+            while self.proc and self.proc.stdout:
+                raw_line = await self.proc.stdout.readline()
+                if not raw_line:
+                    break
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line.startswith("{"):
+                    continue
+                try:
+                    msg = json.loads(line)
+                except Exception:
+                    continue
+                await self._handle_rpc_message(msg)
+        except Exception:
+            pass
+        finally:
+            self.alive = False
+            detail = self.stderr_buf.strip()[-260:]
+            err = RuntimeError(f"AGY ACP 进程已退出{': ' + detail if detail else ''}")
+            for fut in list(self._rpc_waiters.values()):
+                if not fut.done():
+                    fut.set_exception(err)
+            self._rpc_waiters.clear()
+            if callable(self.on_exit):
+                self.on_exit()
+
+    async def _handle_rpc_message(self, msg):
+        if "id" in msg and ("result" in msg or "error" in msg) and "method" not in msg:
+            fut = self._rpc_waiters.pop(msg["id"], None)
+            if fut and not fut.done():
+                if msg.get("error"):
+                    err_obj = msg["error"]
+                    code = err_obj.get("code", "") if isinstance(err_obj, dict) else ""
+                    em = err_obj.get("message", str(err_obj)) if isinstance(err_obj, dict) else str(err_obj)
+                    fut.set_exception(RuntimeError(f"AGY ACP 错误 ({code}): {em}"))
+                else:
+                    fut.set_result(msg.get("result"))
+            return
+
+        method = msg.get("method")
+        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+
+        if "id" in msg and method:
+            if method == "session/request_permission":
+                options = params.get("options") or []
+                reject_id = None
+                for o in options:
+                    if isinstance(o, dict) and str(o.get("kind") or "").startswith("reject"):
+                        reject_id = o.get("optionId")
+                        break
+                outcome = {"outcome": "selected", "optionId": reject_id} if reject_id else {"outcome": "cancelled"}
+                try:
+                    await self._write_json({"jsonrpc": "2.0", "id": msg["id"], "result": {"outcome": outcome}})
+                except Exception:
+                    pass
+            else:
+                try:
+                    await self._write_json(
+                        {"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32601, "message": "Method not supported"}}
+                    )
+                except Exception:
+                    pass
+            return
+
+        if method == "session/update" and self.active_turn:
+            await self._handle_session_update(params)
+
+    async def _handle_session_update(self, params):
+        turn = self.active_turn
+        if not turn:
+            return
+        update = params.get("update") if isinstance(params.get("update"), dict) else params
+        kind = str(update.get("sessionUpdate") or update.get("type") or "").lower()
+        emit = turn["emit"]
+        step = turn["step"]
+        metrics = turn["metrics"]
+
+        if kind in ("agent_thought_chunk", "thought_chunk", "reasoning_chunk"):
+            chunk = _extract_acp_text(update.get("content") or update.get("delta") or update.get("text"))
+            if chunk:
+                turn["thought_parts"].append(chunk)
+                metrics.mark_token(len(chunk))
+                await emit({"type": "ai_thought_delta", "step": step, "delta": chunk})
+                await self._maybe_emit_live_speed(turn)
+        elif kind in ("agent_message_chunk", "message_chunk", "text_chunk"):
+            chunk = _extract_acp_text(update.get("content") or update.get("delta") or update.get("text"))
+            if chunk:
+                turn["text_parts"].append(chunk)
+                metrics.mark_token(len(chunk))
+                if "<tool_call" not in "".join(turn["text_parts"]).lower():
+                    await emit({"type": "ai_text_delta", "step": step, "delta": chunk})
+                await self._maybe_emit_live_speed(turn)
+        elif kind in ("tool_call", "tool_call_update"):
+            title = update.get("title") or update.get("name") or update.get("toolName") or ""
+            if title:
+                await emit({"type": "ai_thought_delta", "step": step, "delta": f"\n[内部工具] {title}\n"})
+        elif kind == "usage_update" or isinstance(update.get("usage"), dict):
+            metrics.add_usage(update.get("usage") or update)
+
+    async def _maybe_emit_live_speed(self, turn):
+        now = time.time()
+        if now - turn["last_speed_emit"] >= 0.45:
+            speed = turn["metrics"].current_live_speed()
+            if speed:
+                turn["last_speed_emit"] = now
+                await turn["emit"]({"type": "ai_live_speed", "tokPerSec": speed})
+
+    async def cancel_active(self):
+        if self.alive and self.acp_session_id:
+            try:
+                await self._write_json(
+                    {"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": self.acp_session_id}}
+                )
+            except Exception:
+                pass
+
+    async def send_turn(self, content, emit, metrics, step=1, timeout=150.0):
+        async with self._lock:
+            if not self.alive or not self.acp_session_id:
+                raise RuntimeError("AGY ACP 会话未就绪")
+            if self.idle_task and not self.idle_task.done():
+                self.idle_task.cancel()
+
+            self.active_turn = {
+                "emit": emit,
+                "metrics": metrics,
+                "step": step,
+                "thought_parts": [],
+                "text_parts": [],
+                "last_speed_emit": 0.0,
+            }
+            metrics.start_decode()
+            try:
+                res = await self._rpc_call(
+                    "session/prompt",
+                    {
+                        "sessionId": self.acp_session_id,
+                        "prompt": [{"type": "text", "text": str(content or "")}],
+                    },
+                    timeout=timeout,
+                )
+                if isinstance(res, dict) and isinstance(res.get("usage"), dict):
+                    metrics.add_usage(res["usage"])
+                text = "".join(self.active_turn["text_parts"]).strip()
+                thought = "".join(self.active_turn["thought_parts"]).strip()
+                return thought, text
+            finally:
+                metrics.end_decode()
+                self.active_turn = None
+                self._touch_idle()
+
+    async def close(self):
+        self.alive = False
+        if self.idle_task and not self.idle_task.done():
+            self.idle_task.cancel()
+        proc = self.proc
+        self.proc = None
+        if proc:
+            try:
+                if proc.stdin and not proc.stdin.is_closing():
+                    proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=1.2)
+            except Exception:
+                kill_process_tree(proc)
+
+
+class AgyStreamSession:
+    """Fallback persistent `agy --input-format stream-json --output-format stream-json` process."""
+
+    def __init__(self, sub_cfg, config_key, effort="medium", proxy_url="", on_exit=None):
+        self.sub_cfg = sub_cfg
+        self.config_key = config_key
+        self.effort = effort or "medium"
+        self.proxy_url = proxy_url
+        self.on_exit = on_exit
+        self.cmd = (sub_cfg.get("command") or "agy").strip()
+        self.model = (sub_cfg.get("model") or "").strip()
+        self.synced_message_count = 0
+        self.alive = False
+        self.proc = None
+        self.reader_task = None
+        self.stderr_task = None
+        self.idle_task = None
+        self.stderr_buf = ""
+        self.pending = None
+        self._lock = asyncio.Lock()
+
+    async def start(self):
+        extra = [x for x in (self.sub_cfg.get("extraArgs") or "").strip().split() if x]
+        has_flag = lambda names: any(a in names for a in extra)
+        args = ["--input-format", "stream-json", "--output-format", "stream-json"]
+        if not has_flag(["--disable-slash-commands"]):
+            args.append("--disable-slash-commands")
+        if not has_flag(["--print-timeout"]):
+            args.extend(["--print-timeout", "110s"])
+        if self.model and not has_flag(["--model", "-m"]):
+            args.extend(["--model", self.model])
+        if self.effort and not has_flag(["--effort"]):
+            args.extend(["--effort", self.effort])
+        args.extend(extra)
+
+        self.proc = await spawn_cli_subprocess(self.cmd, args, cwd=tempfile.gettempdir(), proxy_url=self.proxy_url)
+        self.alive = True
+        self.reader_task = asyncio.create_task(self._read_stdout_loop())
+        self.stderr_task = asyncio.create_task(self._read_stderr_loop())
+        self._touch_idle()
+
+    def _touch_idle(self):
+        if self.idle_task and not self.idle_task.done():
+            self.idle_task.cancel()
+
+        async def _idle_watchdog():
+            try:
+                await asyncio.sleep(600)
+                if not self.pending:
+                    await self.close()
+            except asyncio.CancelledError:
+                pass
+
+        self.idle_task = asyncio.create_task(_idle_watchdog())
+
+    async def _read_stderr_loop(self):
+        try:
+            while self.proc and self.proc.stderr:
+                chunk = await self.proc.stderr.read(2048)
+                if not chunk:
+                    break
+                self.stderr_buf += chunk.decode("utf-8", errors="replace")
+                if len(self.stderr_buf) > 4000:
+                    self.stderr_buf = self.stderr_buf[-2000:]
+        except Exception:
+            pass
+
+    @staticmethod
+    def _extract_text(val):
+        if not val:
+            return ""
+        if isinstance(val, str):
+            return val
+        if isinstance(val, list):
+            return "".join(AgyStreamSession._extract_text(i) for i in val)
+        if isinstance(val, dict):
+            for key in ("response", "text", "content"):
+                v = val.get(key)
+                if isinstance(v, str) and v.strip():
+                    return v
+                if isinstance(v, list):
+                    joined = AgyStreamSession._extract_text(v)
+                    if joined:
+                        return joined
+        return ""
+
+    async def _read_stdout_loop(self):
+        try:
+            while self.proc and self.proc.stdout:
+                raw_line = await self.proc.stdout.readline()
+                if not raw_line:
+                    break
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line.startswith("{"):
+                    continue
+                try:
+                    ev = json.loads(line)
+                except Exception:
+                    continue
+                await self._handle_event(ev)
+        except Exception:
+            pass
+        finally:
+            self.alive = False
+            if self.pending and not self.pending["future"].done():
+                detail = self.stderr_buf.strip()[-300:]
+                code = self.proc.returncode if self.proc else None
+                self.pending["future"].set_exception(
+                    RuntimeError(f"AGY 常驻进程已退出 (退出码 {code}){': ' + detail if detail else ''}")
+                )
+            if callable(self.on_exit):
+                self.on_exit()
+
+    async def _handle_event(self, ev):
+        turn = self.pending
+        if not turn or turn["future"].done():
+            return
+
+        ev_type = str(ev.get("event") or ev.get("type") or "").lower()
+        emit = turn["emit"]
+        step = turn["step"]
+        metrics = turn["metrics"]
+
+        if ev_type == "step_update":
+            turn["step_count"] += 1
+            su = ev.get("step_update") if isinstance(ev.get("step_update"), dict) else ev
+            think_raw = su.get("thinking") or su.get("reasoning") or ev.get("thinking") or ev.get("reasoning")
+            if isinstance(think_raw, str) and think_raw.strip():
+                turn["thinking_parts"].append(think_raw.strip())
+                metrics.mark_token(len(think_raw))
+                await emit({"type": "ai_thought_delta", "step": step, "delta": think_raw.strip() + "\n"})
+
+            td = su.get("text_delta")
+            if isinstance(td, str) and td:
+                turn["delta_parts"].append(td)
+                metrics.mark_token(len(td))
+                if "<tool_call" not in "".join(turn["delta_parts"]).lower():
+                    await emit({"type": "ai_text_delta", "step": step, "delta": td})
+
+            if su.get("step_type") == "agent_response" and su.get("state") == "DONE" and isinstance(su.get("usage"), dict):
+                metrics.add_usage(su["usage"])
+            return
+
+        if ev_type == "result":
+            res_obj = ev.get("result") if isinstance(ev.get("result"), dict) else ev
+            status = str(res_obj.get("status") or "").upper()
+            finished_reason = str(res_obj.get("finished_reason") or "")
+            if isinstance(res_obj.get("usage"), dict):
+                metrics.add_usage(res_obj["usage"])
+
+            self.pending = None
+            self._touch_idle()
+
+            if status == "ERROR" or res_obj.get("error"):
+                raw_err = res_obj.get("error")
+                msg = raw_err if isinstance(raw_err, str) else (
+                    raw_err.get("message") if isinstance(raw_err, dict) else json.dumps(res_obj, ensure_ascii=False)
+                )
+                turn["future"].set_exception(RuntimeError(f"AGY CLI 返回错误: {str(msg)[:400]}"))
+                return
+
+            body = (
+                self._extract_text(res_obj.get("response") or res_obj.get("text") or res_obj.get("content"))
+                or "".join(turn["delta_parts"])
+            ).strip()
+
+            if not body:
+                if finished_reason == "print_timeout":
+                    turn["future"].set_exception(RuntimeError(f"AGY CLI 内部超时 (print_timeout，执行了 {turn['step_count']} 步)。请重试。"))
+                    return
+                turn["future"].set_exception(RuntimeError(f"AGY CLI 未返回文本内容{f' ({finished_reason})' if finished_reason else ''}。"))
+                return
+
+            thinking = "\n".join(turn["thinking_parts"]).strip()
+            turn["future"].set_result((thinking, body))
+
+    async def cancel_active(self):
+        await self.close()
+
+    async def send_turn(self, content, emit, metrics, step=1, timeout=120.0):
+        async with self._lock:
+            if not self.alive or not self.proc or not self.proc.stdin:
+                raise RuntimeError("AGY 常驻进程未就绪")
+            if self.idle_task and not self.idle_task.done():
+                self.idle_task.cancel()
+
+            loop = asyncio.get_running_loop()
+            fut = loop.create_future()
+            self.pending = {
+                "future": fut,
+                "emit": emit,
+                "metrics": metrics,
+                "step": step,
+                "step_count": 0,
+                "thinking_parts": [],
+                "delta_parts": [],
+            }
+            metrics.start_decode()
+
+            payload = json.dumps({"event": "user", "message": {"content": str(content or "")}}, ensure_ascii=False) + "\n"
+            try:
+                self.proc.stdin.write(payload.encode("utf-8"))
+                await self.proc.stdin.drain()
+            except Exception as e:
+                self.pending = None
+                metrics.end_decode()
+                await self.close()
+                raise RuntimeError(f"向 AGY 常驻进程写入失败: {e}")
+
+            try:
+                return await asyncio.wait_for(fut, timeout=timeout)
+            except asyncio.TimeoutError:
+                self.pending = None
+                detail = self.stderr_buf.strip()[-240:]
+                await self.close()
+                raise RuntimeError(f"AGY 常驻进程单轮超时 ({int(timeout)}s){'；输出: ' + detail if detail else ''}")
+            finally:
+                metrics.end_decode()
+
+    async def close(self):
+        self.alive = False
+        if self.idle_task and not self.idle_task.done():
+            self.idle_task.cancel()
+        proc = self.proc
+        self.proc = None
+        if proc:
+            try:
+                if proc.stdin and not proc.stdin.is_closing():
+                    proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=1.2)
+            except Exception:
+                kill_process_tree(proc)
+
+
+class ComfyAiChatEngine:
+    def __init__(self, config_store):
+        self.config_store = config_store
+        self.agy_sessions = {}
+        self.pending_tool_futures = {}
+        self.active_tasks = {}
+        self.cached_catalog = []
+        self._models_cache_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "models_cache.json")
+        self._load_models_cache()
+
+    def _load_models_cache(self):
+        try:
+            if os.path.isfile(self._models_cache_path):
+                with open(self._models_cache_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, list):
+                    self.cached_catalog = data
+        except Exception:
+            pass
+
+    def _save_catalog(self, opts):
+        if not isinstance(opts, list) or not opts:
+            return
+        self.cached_catalog = opts
+        try:
+            os.makedirs(os.path.dirname(self._models_cache_path), exist_ok=True)
+            with open(self._models_cache_path, "w", encoding="utf-8") as f:
+                json.dump(opts, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+    def get_cached_catalog(self):
+        return self.cached_catalog
+
+    @staticmethod
+    def _extract_models_from_catalog(config_options):
+        models = []
+        current_val = ""
+        for opt in config_options or []:
+            if not isinstance(opt, dict):
+                continue
+            cid = str(opt.get("id") or "").lower()
+            cat = str(opt.get("category") or cid).lower()
+            name = str(opt.get("name") or "").lower()
+            if "model" in cat or "model" in cid or "model" in name:
+                current_val = str(opt.get("currentValue") or opt.get("value") or "")
+                raw_opts = opt.get("options") or []
+                for item in raw_opts:
+                    if isinstance(item, dict):
+                        val = str(item.get("value") or item.get("id") or "").strip()
+                        lbl = str(item.get("name") or item.get("label") or val).strip()
+                        if val:
+                            models.append({"id": val, "label": lbl or val})
+                    elif isinstance(item, str) and item.strip():
+                        models.append({"id": item.strip(), "label": item.strip()})
+                if models:
+                    break
+        return models, current_val
+
+    async def list_available_models(
+        self,
+        mode=None,
+        engine=None,
+        command=None,
+        base_url=None,
+        api_key=None,
+        provider=None,
+        proxy_url=None,
+        refresh=False,
+    ):
+        cfg = self.config_store.get()
+        ai_mode = mode or cfg.get("aiMode") or "local"
+        sub = cfg.get("localSubscription") or {}
+        api_cfg = cfg.get("api") or {}
+        eff_proxy = proxy_url if proxy_url is not None else (cfg.get("proxyUrl") or "")
+
+        if ai_mode == "local":
+            eng = (engine or sub.get("engine") or "agy").strip().lower()
+            if eng == "agy":
+                if not refresh:
+                    for s in self.agy_sessions.values():
+                        if isinstance(s, AgyAcpSession) and s.config_options:
+                            models, cur = self._extract_models_from_catalog(s.config_options)
+                            if models:
+                                return {"ok": True, "source": "agy-acp-live", "models": models, "currentModel": cur}
+                    models, cur = self._extract_models_from_catalog(self.cached_catalog)
+                    if models:
+                        return {"ok": True, "source": "agy-acp-cache", "models": models, "currentModel": cur}
+
+                probe_sub = dict(sub)
+                if command:
+                    probe_sub["command"] = command
+                probe = AgyAcpSession(probe_sub, config_key="probe", effort=cfg.get("effort") or "medium", proxy_url=eff_proxy)
+                try:
+                    await probe.start()
+                    if probe.config_options:
+                        self._save_catalog(probe.config_options)
+                    models, cur = self._extract_models_from_catalog(probe.config_options)
+                    return {
+                        "ok": True,
+                        "source": "agy-acp-live",
+                        "models": models,
+                        "currentModel": cur,
+                        "note": "" if models else "AGY ACP 未返回可选模型列表，请留空使用默认模型",
+                    }
+                except Exception as e:
+                    models, cur = self._extract_models_from_catalog(self.cached_catalog)
+                    return {"ok": bool(models), "source": "agy-acp-error", "models": models, "currentModel": cur, "error": str(e)}
+                finally:
+                    await probe.close()
+
+            if eng == "local-relay":
+                relay_base = resolve_relay_base_url(sub)
+                relay_key = sub.get("relayApiKey") or ""
+                return await self._fetch_http_models(relay_base, relay_key, "openai-compatible")
+
+            presets = {
+                "codex": [
+                    {"id": "gpt-5.3-codex", "label": "gpt-5.3-codex"},
+                    {"id": "gpt-5.2-codex", "label": "gpt-5.2-codex"},
+                    {"id": "o3", "label": "o3"},
+                    {"id": "o4-mini", "label": "o4-mini"},
+                    {"id": "gpt-4.1", "label": "gpt-4.1"},
+                ],
+                "claude": [
+                    {"id": "claude-sonnet-4-6", "label": "Claude Sonnet 4.6"},
+                    {"id": "claude-opus-4-6", "label": "Claude Opus 4.6"},
+                    {"id": "claude-haiku-4-5", "label": "Claude Haiku 4.5"},
+                ],
+                "gemini": [
+                    {"id": "gemini-2.5-pro", "label": "Gemini 2.5 Pro"},
+                    {"id": "gemini-2.5-flash", "label": "Gemini 2.5 Flash"},
+                ],
+            }
+            return {"ok": True, "source": "cli-preset", "models": presets.get(eng, [])}
+
+        prov = provider or api_cfg.get("provider") or "openai-compatible"
+        b_url = base_url if base_url is not None else (api_cfg.get("baseUrl") or "")
+        a_key = api_key if api_key is not None else (api_cfg.get("apiKey") or "")
+        return await self._fetch_http_models(b_url, a_key, prov)
+
+    async def _fetch_http_models(self, base_url, api_key, provider="openai-compatible"):
+        timeout = aiohttp.ClientTimeout(total=12)
+        if provider == "anthropic":
+            clean_base = (base_url or "".join(["https", "://api.anthropic.com"])).rstrip("/")
+            url = f"{clean_base}/v1/models"
+            headers = {"x-api-key": api_key or "", "anthropic-version": "2023-06-01"}
+            try:
+                async with aiohttp.ClientSession(timeout=timeout) as session:
+                    async with session.get(url, headers=headers) as resp:
+                        if resp.status < 400:
+                            data = await resp.json()
+                            items = data.get("data") or []
+                            models = [
+                                {"id": str(m["id"]), "label": str(m.get("display_name") or m["id"])}
+                                for m in items
+                                if isinstance(m, dict) and m.get("id")
+                            ]
+                            if models:
+                                return {"ok": True, "source": "anthropic-live", "models": models}
+            except Exception:
+                pass
+            return {
+                "ok": True,
+                "source": "anthropic-preset",
+                "models": [
+                    {"id": "claude-sonnet-4-6", "label": "Claude Sonnet 4.6"},
+                    {"id": "claude-opus-4-6", "label": "Claude Opus 4.6"},
+                    {"id": "claude-haiku-4-5", "label": "Claude Haiku 4.5"},
+                ],
+            }
+
+        clean_base = (base_url or "".join(["https", "://api.openai.com/v1"])).rstrip("/")
+        url = f"{clean_base}/models"
+        headers = {}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(url, headers=headers) as resp:
+                    if resp.status >= 400:
+                        txt = await resp.text()
+                        return {"ok": False, "source": "api-error", "models": [], "error": f"拉取失败 ({resp.status}): {txt[:180]}"}
+                    data = await resp.json()
+                    raw_list = data.get("data") if isinstance(data, dict) else (data if isinstance(data, list) else [])
+                    seen = set()
+                    models = []
+                    for item in raw_list:
+                        mid = str(item.get("id") if isinstance(item, dict) else item).strip()
+                        if mid and mid not in seen:
+                            seen.add(mid)
+                            models.append({"id": mid, "label": mid})
+                    models.sort(key=lambda x: x["id"].lower())
+                    return {"ok": True, "source": "api-live", "models": models}
+        except Exception as e:
+            return {"ok": False, "source": "api-error", "models": [], "error": f"拉取模型失败: {e}"}
+
+    def resolve_canvas_tool(self, call_id, result):
+        fut = self.pending_tool_futures.pop(str(call_id), None)
+        if fut and not fut.done():
+            fut.set_result(result)
+            return True
+        return False
+
+    async def reset_session(self, session_id=None):
+        if not session_id:
+            await self.close_all_sessions()
+            return
+        key = str(session_id)
+        sess = self.agy_sessions.pop(key, None)
+        if sess:
+            await sess.close()
+
+    async def close_all_sessions(self):
+        sessions = list(self.agy_sessions.values())
+        self.agy_sessions.clear()
+        for s in sessions:
+            try:
+                await s.close()
+            except Exception:
+                pass
+
+    async def cancel_turn(self, session_id):
+        key = str(session_id or "default")
+        cancelled = False
+        sess = self.agy_sessions.get(key)
+        if sess:
+            try:
+                await sess.cancel_active()
+                cancelled = True
+            except Exception:
+                pass
+        task = self.active_tasks.get(key)
+        if task and not task.done():
+            task.cancel()
+            cancelled = True
+        return cancelled
+
+    def _record_output_from_tool(self, turn_outputs, name, args, result):
+        if not isinstance(result, dict) or not result.get("ok", True):
+            return
+        if name == "add_node":
+            nid = result.get("node_id")
+            cls = args.get("class_type") or result.get("class_type") or "Node"
+            title = args.get("title") or cls
+            turn_outputs.append({
+                "kind": "node",
+                "title": f"{title} #{nid}" if nid is not None else title,
+                "subtitle": f"新增节点 · {cls}",
+                "nodeId": nid,
+                "payload": args.get("widgets") or {},
+            })
+        elif name == "update_node":
+            nid = args.get("node_id")
+            updated = result.get("updated_widgets") or list((args.get("widgets") or {}).keys())
+            turn_outputs.append({
+                "kind": "node_edit",
+                "title": f"节点 #{nid}",
+                "subtitle": f"更新参数 · {', '.join(updated[:4])}" if updated else "更新标题/参数",
+                "nodeId": nid,
+                "payload": args.get("widgets") or {},
+            })
+        elif name == "load_template_workflow":
+            tpl = args.get("template") or "workflow"
+            cnt = result.get("node_count") or ""
+            turn_outputs.append({
+                "kind": "workflow",
+                "title": f"工作流模板: {tpl}",
+                "subtitle": f"画布已构建 {cnt} 个节点" if cnt else "已加载至原生画布",
+                "nodeId": None,
+                "payload": args,
+            })
+        elif name == "queue_prompt":
+            turn_outputs.append({
+                "kind": "queue",
+                "title": "ComfyUI 生图队列已提交",
+                "subtitle": args.get("reason") or "原生画布开始执行",
+                "nodeId": None,
+                "payload": result,
+            })
+
+    async def _execute_tool(self, name, args, emit, turn_outputs):
+        label = TOOL_LABELS.get(name, f"执行 {name}")
+        target_node_id = args.get("node_id") or args.get("to_node")
+        await emit({"type": "ai_step_start", "tool": name, "label": label, "args": args, "targetNodeId": target_node_id})
+
+        try:
+            if name in BACKEND_ONLY_TOOLS:
+                result = execute_backend_comfy_tool(name, args)
+            else:
+                call_id = f"tc_{uuid.uuid4().hex[:10]}"
+                loop = asyncio.get_running_loop()
+                fut = loop.create_future()
+                self.pending_tool_futures[call_id] = fut
+                await emit({"type": "canvas_tool_call", "callId": call_id, "name": name, "args": args})
+                try:
+                    result = await asyncio.wait_for(fut, timeout=45.0)
+                except asyncio.TimeoutError:
+                    self.pending_tool_futures.pop(call_id, None)
+                    result = {"ok": False, "error": "前端原生画布执行超时，请确保 ComfyUI 页面处于打开状态"}
+
+            ok = bool(result.get("ok", True)) if isinstance(result, dict) else True
+            self._record_output_from_tool(turn_outputs, name, args, result)
+            await emit(
+                {
+                    "type": "ai_step_end",
+                    "tool": name,
+                    "label": label,
+                    "ok": ok,
+                    "result": result,
+                    "error": result.get("error") if isinstance(result, dict) and not ok else None,
+                    "targetNodeId": (result.get("node_id") if isinstance(result, dict) else None) or target_node_id,
+                }
+            )
+            return result
+        except Exception as e:
+            await emit({"type": "ai_step_end", "tool": name, "label": label, "ok": False, "error": str(e)})
+            return {"ok": False, "error": str(e)}
+
+    async def run_chat(self, messages, session_id="default", graph_snapshot=None, overrides=None, emit=None):
+        if emit is None:
+            async def _noop(_):
+                pass
+            emit = _noop
+
+        key = str(session_id or "default")
+        self.active_tasks[key] = asyncio.current_task()
+        overrides = overrides or {}
+
+        try:
+            cfg = self.config_store.get()
+            ai_mode = overrides.get("aiMode") or cfg.get("aiMode") or "local"
+            effort = overrides.get("effort") or cfg.get("effort") or "medium"
+            context_limit = int(cfg.get("contextLimit") or 200000)
+            proxy_url = cfg.get("proxyUrl") or ""
+            max_steps = 8
+
+            if ai_mode == "local":
+                sub = dict(cfg.get("localSubscription") or {})
+                if overrides.get("engine"):
+                    sub["engine"] = overrides["engine"]
+                if overrides.get("model") is not None and overrides.get("model") != "":
+                    sub["model"] = overrides["model"]
+                if overrides.get("protocol"):
+                    sub["protocol"] = overrides["protocol"]
+
+                engine = sub.get("engine") or "agy"
+                if engine == "local-relay":
+                    return await self._run_openai_loop(
+                        base_url=resolve_relay_base_url(sub),
+                        api_key=sub.get("relayApiKey") or "",
+                        model=sub.get("relayModel") or cfg["api"].get("model") or "gpt-4o",
+                        temperature=cfg["api"].get("temperature", 0.3),
+                        effort=effort,
+                        context_limit=context_limit,
+                        messages=messages,
+                        graph_snapshot=graph_snapshot,
+                        max_steps=max_steps,
+                        emit=emit,
+                    )
+                if engine == "agy":
+                    return await self._run_persistent_agy_loop(
+                        sub_cfg=sub,
+                        effort=effort,
+                        proxy_url=proxy_url,
+                        context_limit=context_limit,
+                        messages=messages,
+                        session_id=key,
+                        graph_snapshot=graph_snapshot,
+                        max_steps=max_steps,
+                        emit=emit,
+                    )
+                return await self._run_single_cli_loop(
+                    sub_cfg=sub,
+                    effort=effort,
+                    proxy_url=proxy_url,
+                    context_limit=context_limit,
+                    messages=messages,
+                    graph_snapshot=graph_snapshot,
+                    max_steps=max_steps,
+                    emit=emit,
+                )
+
+            api_cfg = dict(cfg.get("api") or {})
+            if overrides.get("model"):
+                api_cfg["model"] = overrides["model"]
+
+            if api_cfg.get("provider") == "anthropic":
+                return await self._run_anthropic_loop(
+                    api_cfg=api_cfg,
+                    effort=effort,
+                    context_limit=context_limit,
+                    messages=messages,
+                    graph_snapshot=graph_snapshot,
+                    max_steps=max_steps,
+                    emit=emit,
+                )
+
+            return await self._run_openai_loop(
+                base_url=api_cfg.get("baseUrl") or "",
+                api_key=api_cfg.get("apiKey") or "",
+                model=api_cfg.get("model") or "gpt-4o",
+                temperature=api_cfg.get("temperature", 0.3),
+                effort=effort,
+                context_limit=context_limit,
+                messages=messages,
+                graph_snapshot=graph_snapshot,
+                max_steps=max_steps,
+                emit=emit,
+            )
+        finally:
+            if self.active_tasks.get(key) is asyncio.current_task():
+                self.active_tasks.pop(key, None)
+
+    async def _run_persistent_agy_loop(
+        self, sub_cfg, effort, proxy_url, context_limit, messages, session_id, graph_snapshot, max_steps, emit
+    ):
+        key = str(session_id or "default")
+        wanted_proto = (sub_cfg.get("protocol") or "acp").lower()
+        config_key = json.dumps(
+            {
+                "cmd": (sub_cfg.get("command") or "agy").strip(),
+                "model": (sub_cfg.get("model") or "").strip(),
+                "effort": effort,
+                "protocol": wanted_proto,
+                "extra": (sub_cfg.get("extraArgs") or "").strip(),
+            },
+            sort_keys=True,
+        )
+
+        sess = self.agy_sessions.get(key)
+        need_fresh = (
+            sess is None
+            or not sess.alive
+            or sess.config_key != config_key
+            or len(messages) <= sess.synced_message_count
+        )
+
+        used_proto = wanted_proto
+        if need_fresh:
+            if sess:
+                await sess.close()
+            if wanted_proto == "acp":
+                try:
+                    sess = AgyAcpSession(
+                        sub_cfg,
+                        config_key,
+                        effort=effort,
+                        proxy_url=proxy_url,
+                        on_exit=lambda: self.agy_sessions.pop(key, None) if self.agy_sessions.get(key) is sess else None,
+                        on_catalog=self._save_catalog,
+                    )
+                    await sess.start()
+                    used_proto = "acp"
+                except Exception as acp_err:
+                    await emit({"type": "ai_thought_delta", "step": 1, "delta": f"[回退 stream-json: {acp_err}]\n"})
+                    sess = AgyStreamSession(
+                        sub_cfg,
+                        config_key,
+                        effort=effort,
+                        proxy_url=proxy_url,
+                        on_exit=lambda: self.agy_sessions.pop(key, None) if self.agy_sessions.get(key) is sess else None,
+                    )
+                    await sess.start()
+                    used_proto = "stream-json"
+            else:
+                sess = AgyStreamSession(
+                    sub_cfg,
+                    config_key,
+                    effort=effort,
+                    proxy_url=proxy_url,
+                    on_exit=lambda: self.agy_sessions.pop(key, None) if self.agy_sessions.get(key) is sess else None,
+                )
+                await sess.start()
+                used_proto = "stream-json"
+            self.agy_sessions[key] = sess
+        else:
+            used_proto = "acp" if isinstance(sess, AgyAcpSession) else "stream-json"
+
+        metrics = TurnMetricsTracker(
+            context_limit=context_limit,
+            model=sub_cfg.get("model") or "AGY",
+            effort=effort,
+            protocol=f"AGY · {used_proto.upper()}",
+        )
+        turn_outputs = []
+        prompt_chars_total = sum(len(str(m.get("content") or "")) for m in messages)
+
+        is_reused = not need_fresh
+        if need_fresh:
+            sys_prompt = build_system_prompt(is_cli_mode=True, graph_snapshot=graph_snapshot)
+            hist = [f"[{'ASSISTANT' if m.get('role') == 'assistant' else 'USER'}]\n{m.get('content') or ''}" for m in messages]
+            next_prompt = f"[SYSTEM]\n{sys_prompt}\n\n" + "\n\n".join(hist)
+        else:
+            new_msgs = messages[sess.synced_message_count :]
+            snap_note = ""
+            if graph_snapshot:
+                snap_text = json.dumps(graph_snapshot, ensure_ascii=False)[:3500]
+                snap_note = f"\n\n[当前原生画布最新快照]\n{snap_text}"
+            next_prompt = (
+                "\n\n".join(
+                    str(m.get("content") or "") if m.get("role") == "user" else f"[ASSISTANT]\n{m.get('content') or ''}"
+                    for m in new_msgs
+                )
+                + snap_note
+            )
+
+        for step in range(max_steps):
+            tag = "常驻复用" if (is_reused or step > 0) else "首次启动"
+            await emit(
+                {
+                    "type": "ai_thinking",
+                    "step": step + 1,
+                    "mode": "local-cli",
+                    "engine": f"AGY · {used_proto.upper()} ({tag})",
+                }
+            )
+
+            try:
+                thought_raw, body_raw = await sess.send_turn(next_prompt, emit=emit, metrics=metrics, step=step + 1, timeout=150.0)
+            except Exception:
+                await self.reset_session(key)
+                raise
+
+            tag_thought, clean_text = extract_reasoning(body_raw, thought_raw)
+            calls = parse_cli_tool_calls(clean_text)
+
+            if not calls:
+                sess.synced_message_count = len(messages) + 1
+                final_text = clean_text or "操作已完成。"
+                final_metrics = metrics.finalize(fallback_prompt_chars=prompt_chars_total)
+                await emit({"type": "ai_turn_metrics", "metrics": final_metrics, "outputs": turn_outputs})
+                await emit({"type": "ai_message", "content": final_text, "thinking": tag_thought, "done": True})
+                return {"reply": final_text}
+
+            narrative = re.sub(r"<tool_call>[\s\S]*?</tool_call>", "", clean_text, flags=re.IGNORECASE).strip()
+            if narrative:
+                await emit({"type": "ai_thought_delta", "step": step + 1, "delta": f"\n{narrative}\n"})
+
+            results_text = []
+            for call in calls:
+                tool_res = await self._execute_tool(call["name"], call["arguments"], emit, turn_outputs)
+                results_text.append(
+                    f'<tool_result name="{call["name"]}">{json.dumps(tool_res, ensure_ascii=False)}</tool_result>'
+                )
+
+            next_prompt = (
+                "[TOOL_RESULTS]\n"
+                + "\n".join(results_text)
+                + "\n请根据工具返回结果继续下一步操作，或直接给出面向用户的最终简体中文回复。"
+            )
+
+        sess.synced_message_count = len(messages) + 1
+        final_metrics = metrics.finalize(fallback_prompt_chars=prompt_chars_total)
+        await emit({"type": "ai_turn_metrics", "metrics": final_metrics, "outputs": turn_outputs})
+        fallback = "已完成本轮最大操作步数，原生画布修改已生效，你可以继续下达指令。"
+        await emit({"type": "ai_message", "content": fallback, "done": True})
+        return {"reply": fallback}
+
+    async def _run_single_cli_turn(self, sub_cfg, effort, proxy_url, prompt_text, emit, metrics, step):
+        engine = sub_cfg.get("engine") or "codex"
+        cmd = (sub_cfg.get("command") or engine).strip()
+        model = (sub_cfg.get("model") or "").strip()
+        extra = [x for x in (sub_cfg.get("extraArgs") or "").strip().split() if x]
+
+        if engine == "codex":
+            args = ["exec", "--json", "--skip-git-repo-check"]
+            if effort:
+                args.extend(["-c", f"model_reasoning_effort={effort}"])
+            if model:
+                args.extend(["-m", model])
+            args.extend(extra + ["-"])
+        elif engine == "claude":
+            args = ["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]
+            if model:
+                args.extend(["--model", model])
+            args.extend(extra)
+        elif engine == "gemini":
+            args = []
+            if model:
+                args.extend(["-m", model])
+            args.extend(extra)
+        else:
+            args = list(extra)
+
+        proc = await spawn_cli_subprocess(cmd, args, cwd=tempfile.gettempdir(), proxy_url=proxy_url)
+        metrics.start_decode()
+        text_parts = []
+        thought_parts = []
+        stderr_chunks = []
+
+        async def _read_err():
+            while proc.stderr:
+                c = await proc.stderr.read(2048)
+                if not c:
+                    break
+                stderr_chunks.append(c.decode("utf-8", errors="replace"))
+
+        err_task = asyncio.create_task(_read_err())
+        try:
+            if proc.stdin:
+                proc.stdin.write(prompt_text.encode("utf-8"))
+                await proc.stdin.drain()
+                proc.stdin.close()
+
+            while proc.stdout:
+                raw_line = await asyncio.wait_for(proc.stdout.readline(), timeout=120.0)
+                if not raw_line:
+                    break
+                line = raw_line.decode("utf-8", errors="replace")
+                stripped = line.strip()
+
+                if engine == "codex" and stripped.startswith("{"):
+                    try:
+                        ev = json.loads(stripped)
+                        etype = ev.get("type") or ""
+                        item = ev.get("item") if isinstance(ev.get("item"), dict) else {}
+                        if etype == "item.completed":
+                            itype = item.get("type") or ""
+                            t = item.get("text") or ""
+                            if itype == "reasoning" and t:
+                                thought_parts.append(t)
+                                metrics.mark_token(len(t))
+                                await emit({"type": "ai_thought_delta", "step": step, "delta": t + "\n"})
+                            elif itype == "agent_message" and t:
+                                text_parts.append(t)
+                                metrics.mark_token(len(t))
+                                if "<tool_call" not in t.lower():
+                                    await emit({"type": "ai_text_delta", "step": step, "delta": t})
+                        elif etype == "turn.completed" and isinstance(ev.get("usage"), dict):
+                            metrics.add_usage(ev["usage"])
+                        continue
+                    except Exception:
+                        pass
+
+                if engine == "claude" and stripped.startswith("{"):
+                    try:
+                        ev = json.loads(stripped)
+                        etype = ev.get("type") or ""
+                        if etype == "stream_event":
+                            inner = ev.get("event") or {}
+                            delta = inner.get("delta") if isinstance(inner.get("delta"), dict) else {}
+                            dtype = delta.get("type") or ""
+                            if dtype == "thinking_delta" and delta.get("thinking"):
+                                d = delta["thinking"]
+                                thought_parts.append(d)
+                                metrics.mark_token(len(d))
+                                await emit({"type": "ai_thought_delta", "step": step, "delta": d})
+                            elif dtype == "text_delta" and delta.get("text"):
+                                d = delta["text"]
+                                text_parts.append(d)
+                                metrics.mark_token(len(d))
+                                if "<tool_call" not in "".join(text_parts).lower():
+                                    await emit({"type": "ai_text_delta", "step": step, "delta": d})
+                        elif etype == "result":
+                            if isinstance(ev.get("usage"), dict):
+                                metrics.add_usage(ev["usage"])
+                            if not text_parts and isinstance(ev.get("result"), str):
+                                text_parts.append(ev["result"])
+                        continue
+                    except Exception:
+                        pass
+
+                text_parts.append(line)
+                metrics.mark_token(len(line))
+                if "<tool_call" not in "".join(text_parts).lower():
+                    await emit({"type": "ai_text_delta", "step": step, "delta": line})
+
+            await asyncio.wait_for(proc.wait(), timeout=15.0)
+            await err_task
+        except asyncio.TimeoutError:
+            kill_process_tree(proc)
+            raise RuntimeError(f"本地 CLI ({cmd}) 响应超时")
+        finally:
+            metrics.end_decode()
+
+        full_text = "".join(text_parts).strip()
+        full_thought = "".join(thought_parts).strip()
+        if proc.returncode != 0 and not full_text:
+            raise RuntimeError(f"本地 CLI ({cmd}) 退出码 {proc.returncode}: {''.join(stderr_chunks).strip()[:300]}")
+        return full_thought, full_text
+
+    async def _run_single_cli_loop(self, sub_cfg, effort, proxy_url, context_limit, messages, graph_snapshot, max_steps, emit):
+        engine = sub_cfg.get("engine") or "codex"
+        sys_prompt = build_system_prompt(is_cli_mode=True, graph_snapshot=graph_snapshot)
+        transcript = [f"[SYSTEM]\n{sys_prompt}"]
+        for m in messages:
+            transcript.append(f"[{'ASSISTANT' if m.get('role') == 'assistant' else 'USER'}]\n{m.get('content') or ''}")
+
+        metrics = TurnMetricsTracker(
+            context_limit=context_limit,
+            model=sub_cfg.get("model") or engine.upper(),
+            effort=effort,
+            protocol=f"{engine.upper()} · CLI",
+        )
+        turn_outputs = []
+        prompt_chars_total = sum(len(str(m.get("content") or "")) for m in messages)
+
+        for step in range(max_steps):
+            await emit({"type": "ai_thinking", "step": step + 1, "mode": "local-cli", "engine": engine.upper()})
+            thought_raw, body_raw = await self._run_single_cli_turn(
+                sub_cfg, effort, proxy_url, "\n\n".join(transcript), emit, metrics, step + 1
+            )
+            tag_thought, clean_text = extract_reasoning(body_raw, thought_raw)
+            calls = parse_cli_tool_calls(clean_text)
+            if not calls:
+                final_text = clean_text or "操作已完成。"
+                final_metrics = metrics.finalize(fallback_prompt_chars=prompt_chars_total)
+                await emit({"type": "ai_turn_metrics", "metrics": final_metrics, "outputs": turn_outputs})
+                await emit({"type": "ai_message", "content": final_text, "thinking": tag_thought, "done": True})
+                return {"reply": final_text}
+
+            transcript.append(f"[ASSISTANT]\n{clean_text}")
+            results_text = []
+            for call in calls:
+                tool_res = await self._execute_tool(call["name"], call["arguments"], emit, turn_outputs)
+                results_text.append(
+                    f'<tool_result name="{call["name"]}">{json.dumps(tool_res, ensure_ascii=False)}</tool_result>'
+                )
+            transcript.append("[TOOL_RESULTS]\n" + "\n".join(results_text))
+
+        final_metrics = metrics.finalize(fallback_prompt_chars=prompt_chars_total)
+        await emit({"type": "ai_turn_metrics", "metrics": final_metrics, "outputs": turn_outputs})
+        fallback = "已完成本轮最大操作步数，请检查原生画布状态。"
+        await emit({"type": "ai_message", "content": fallback, "done": True})
+        return {"reply": fallback}
+
+    async def _run_openai_loop(
+        self, base_url, api_key, model, temperature, effort, context_limit, messages, graph_snapshot, max_steps, emit
+    ):
+        clean_base = (base_url or "".join(["https", "://api.openai.com/v1"])).rstrip("/")
+        url = f"{clean_base}/chat/completions"
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+
+        convo = [{"role": "system", "content": build_system_prompt(is_cli_mode=False, graph_snapshot=graph_snapshot)}]
+        for m in messages:
+            if m.get("role") in ("user", "assistant"):
+                convo.append({"role": m["role"], "content": str(m.get("content") or "")})
+
+        metrics = TurnMetricsTracker(
+            context_limit=context_limit,
+            model=model or "OpenAI",
+            effort=effort,
+            protocol="API · Stream",
+        )
+        turn_outputs = []
+        prompt_chars_total = sum(len(str(m.get("content") or "")) for m in convo)
+
+        timeout = aiohttp.ClientTimeout(total=180)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            for step in range(max_steps):
+                await emit({"type": "ai_thinking", "step": step + 1, "mode": "api", "engine": model or "API"})
+                payload = {
+                    "model": model or "gpt-4o",
+                    "messages": convo,
+                    "tools": COMFY_TOOLS,
+                    "tool_choice": "auto",
+                    "temperature": float(temperature if temperature is not None else 0.3),
+                    "stream": True,
+                    "stream_options": {"include_usage": True},
+                }
+
+                metrics.start_decode()
+                text_parts = []
+                thought_parts = []
+                tool_calls_map = {}
+                last_speed_emit = 0.0
+
+                async with session.post(url, headers=headers, json=payload) as resp:
+                    if resp.status >= 400:
+                        err_text = await resp.text()
+                        metrics.end_decode()
+                        raise RuntimeError(f"API 请求失败 ({resp.status}): {err_text[:350]}")
+
+                    async for raw_line in resp.content:
+                        line = raw_line.decode("utf-8", errors="replace").strip()
+                        if not line or not line.startswith("data:"):
+                            continue
+                        data_str = line[5:].strip()
+                        if data_str == "[DONE]":
+                            break
+                        try:
+                            chunk = json.loads(data_str)
+                        except Exception:
+                            continue
+
+                        if isinstance(chunk.get("usage"), dict):
+                            metrics.add_usage(chunk["usage"])
+
+                        choices = chunk.get("choices") or []
+                        if not choices:
+                            continue
+                        delta = choices[0].get("delta") or {}
+
+                        r_chunk = delta.get("reasoning_content") or delta.get("reasoning") or ""
+                        if r_chunk:
+                            thought_parts.append(r_chunk)
+                            metrics.mark_token(len(r_chunk))
+                            await emit({"type": "ai_thought_delta", "step": step + 1, "delta": r_chunk})
+
+                        c_chunk = delta.get("content") or ""
+                        if c_chunk:
+                            text_parts.append(c_chunk)
+                            metrics.mark_token(len(c_chunk))
+                            await emit({"type": "ai_text_delta", "step": step + 1, "delta": c_chunk})
+
+                        if delta.get("tool_calls"):
+                            for tc in delta["tool_calls"]:
+                                idx = tc.get("index", 0)
+                                entry = tool_calls_map.setdefault(
+                                    idx,
+                                    {"id": tc.get("id") or f"tc_{idx}", "type": "function", "function": {"name": "", "arguments": ""}},
+                                )
+                                if tc.get("id"):
+                                    entry["id"] = tc["id"]
+                                fn = tc.get("function") or {}
+                                if fn.get("name"):
+                                    entry["function"]["name"] += fn["name"]
+                                if fn.get("arguments"):
+                                    entry["function"]["arguments"] += fn["arguments"]
+
+                        now = time.time()
+                        if now - last_speed_emit >= 0.45:
+                            spd = metrics.current_live_speed()
+                            if spd:
+                                last_speed_emit = now
+                                await emit({"type": "ai_live_speed", "tokPerSec": spd})
+
+                metrics.end_decode()
+
+                raw_text = "".join(text_parts)
+                raw_thought = "".join(thought_parts)
+                reasoning, clean_text = extract_reasoning(raw_text, raw_thought)
+                tool_calls = [tool_calls_map[k] for k in sorted(tool_calls_map.keys())]
+
+                if not tool_calls:
+                    final_text = clean_text or "操作已完成。"
+                    final_metrics = metrics.finalize(fallback_prompt_chars=prompt_chars_total)
+                    await emit({"type": "ai_turn_metrics", "metrics": final_metrics, "outputs": turn_outputs})
+                    await emit({"type": "ai_message", "content": final_text, "thinking": reasoning, "done": True})
+                    return {"reply": final_text}
+
+                convo.append({"role": "assistant", "content": clean_text or None, "tool_calls": tool_calls})
+                for tc in tool_calls:
+                    fn_name = tc["function"]["name"]
+                    try:
+                        fn_args = json.loads(tc["function"].get("arguments") or "{}")
+                    except Exception:
+                        fn_args = {}
+                    tool_res = await self._execute_tool(fn_name, fn_args, emit, turn_outputs)
+                    convo.append(
+                        {"role": "tool", "tool_call_id": tc["id"], "content": json.dumps(tool_res, ensure_ascii=False)}
+                    )
+
+        final_metrics = metrics.finalize(fallback_prompt_chars=prompt_chars_total)
+        await emit({"type": "ai_turn_metrics", "metrics": final_metrics, "outputs": turn_outputs})
+        fallback = "已完成本轮最大工具调用步数，请检查原生画布状态。"
+        await emit({"type": "ai_message", "content": fallback, "done": True})
+        return {"reply": fallback}
+
+    async def _run_anthropic_loop(self, api_cfg, effort, context_limit, messages, graph_snapshot, max_steps, emit):
+        clean_base = (api_cfg.get("baseUrl") or "".join(["https", "://api.anthropic.com"])).rstrip("/")
+        url = f"{clean_base}/v1/messages"
+        headers = {
+            "Content-Type": "application/json",
+            "x-api-key": api_cfg.get("apiKey") or "",
+            "anthropic-version": "2023-06-01",
+        }
+        tools = [
+            {
+                "name": t["function"]["name"],
+                "description": t["function"]["description"],
+                "input_schema": t["function"]["parameters"],
+            }
+            for t in COMFY_TOOLS
+        ]
+        sys_prompt = build_system_prompt(is_cli_mode=False, graph_snapshot=graph_snapshot)
+        convo = [
+            {"role": m["role"], "content": str(m.get("content") or "")}
+            for m in messages
+            if m.get("role") in ("user", "assistant")
+        ]
+
+        metrics = TurnMetricsTracker(
+            context_limit=context_limit,
+            model=api_cfg.get("model") or "Claude",
+            effort=effort,
+            protocol="Anthropic · Stream",
+        )
+        turn_outputs = []
+        prompt_chars_total = sum(len(str(m.get("content") or "")) for m in convo)
+
+        timeout = aiohttp.ClientTimeout(total=180)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            for step in range(max_steps):
+                await emit({"type": "ai_thinking", "step": step + 1, "mode": "api", "engine": api_cfg.get("model") or "Anthropic"})
+                payload = {
+                    "model": api_cfg.get("model") or "claude-3-7-sonnet-20250219",
+                    "max_tokens": 4096,
+                    "system": sys_prompt,
+                    "messages": convo,
+                    "tools": tools,
+                    "stream": True,
+                }
+
+                metrics.start_decode()
+                text_parts = []
+                thought_parts = []
+                tool_uses = []
+                current_tool = None
+
+                async with session.post(url, headers=headers, json=payload) as resp:
+                    if resp.status >= 400:
+                        err_text = await resp.text()
+                        metrics.end_decode()
+                        raise RuntimeError(f"Anthropic 请求失败 ({resp.status}): {err_text[:350]}")
+
+                    async for raw_line in resp.content:
+                        line = raw_line.decode("utf-8", errors="replace").strip()
+                        if not line.startswith("data:"):
+                            continue
+                        try:
+                            ev = json.loads(line[5:].strip())
+                        except Exception:
+                            continue
+                        etype = ev.get("type") or ""
+                        if etype == "message_start":
+                            u = (ev.get("message") or {}).get("usage")
+                            if u:
+                                metrics.add_usage(u)
+                        elif etype == "message_delta" and isinstance(ev.get("usage"), dict):
+                            metrics.add_usage(ev["usage"])
+                        elif etype == "content_block_start":
+                            cb = ev.get("content_block") or {}
+                            if cb.get("type") == "tool_use":
+                                current_tool = {"id": cb.get("id"), "name": cb.get("name"), "input_json": ""}
+                        elif etype == "content_block_delta":
+                            delta = ev.get("delta") or {}
+                            dtype = delta.get("type") or ""
+                            if dtype == "thinking_delta" and delta.get("thinking"):
+                                d = delta["thinking"]
+                                thought_parts.append(d)
+                                metrics.mark_token(len(d))
+                                await emit({"type": "ai_thought_delta", "step": step + 1, "delta": d})
+                            elif dtype == "text_delta" and delta.get("text"):
+                                d = delta["text"]
+                                text_parts.append(d)
+                                metrics.mark_token(len(d))
+                                await emit({"type": "ai_text_delta", "step": step + 1, "delta": d})
+                            elif dtype == "input_json_delta" and current_tool is not None:
+                                current_tool["input_json"] += delta.get("partial_json") or ""
+                        elif etype == "content_block_stop" and current_tool is not None:
+                            try:
+                                parsed_in = json.loads(current_tool["input_json"] or "{}")
+                            except Exception:
+                                parsed_in = {}
+                            tool_uses.append({"id": current_tool["id"], "name": current_tool["name"], "input": parsed_in})
+                            current_tool = None
+
+                metrics.end_decode()
+
+                final_text = "".join(text_parts).strip()
+                final_thought = "".join(thought_parts).strip()
+                if not tool_uses:
+                    final_metrics = metrics.finalize(fallback_prompt_chars=prompt_chars_total)
+                    await emit({"type": "ai_turn_metrics", "metrics": final_metrics, "outputs": turn_outputs})
+                    await emit({"type": "ai_message", "content": final_text or "操作已完成。", "thinking": final_thought, "done": True})
+                    return {"reply": final_text}
+
+                assistant_blocks = []
+                if final_text:
+                    assistant_blocks.append({"type": "text", "text": final_text})
+                for tu in tool_uses:
+                    assistant_blocks.append({"type": "tool_use", "id": tu["id"], "name": tu["name"], "input": tu["input"]})
+                convo.append({"role": "assistant", "content": assistant_blocks})
+
+                result_blocks = []
+                for tu in tool_uses:
+                    tool_res = await self._execute_tool(tu["name"], tu["input"], emit, turn_outputs)
+                    result_blocks.append(
+                        {"type": "tool_result", "tool_use_id": tu["id"], "content": json.dumps(tool_res, ensure_ascii=False)}
+                    )
+                convo.append({"role": "user", "content": result_blocks})
+
+        final_metrics = metrics.finalize(fallback_prompt_chars=prompt_chars_total)
+        await emit({"type": "ai_turn_metrics", "metrics": final_metrics, "outputs": turn_outputs})
+        fallback = "已完成本轮最大工具调用步数，请检查原生画布状态。"
+        await emit({"type": "ai_message", "content": fallback, "done": True})
+        return {"reply": fallback}

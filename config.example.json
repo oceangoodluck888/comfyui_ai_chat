@@ -1,0 +1,42 @@
+{
+  "aiMode": "local",
+  "effort": "medium",
+  "contextLimit": 200000,
+  "proxyUrl": "",
+  "promptMacros": [
+    {
+      "name": "hd",
+      "desc": "高清修复/放大",
+      "text": "在当前画布后追加一套高清放大（Upscale / Hires Fix）管线，先检查我本地可用的放大模型"
+    },
+    {
+      "name": "fix",
+      "desc": "排查节点报错",
+      "text": "读取当前画布的所有节点、参数和连线，帮我排查可能报错或缺失连线的地方并直接修复"
+    },
+    {
+      "name": "opt",
+      "desc": "优化提示词与采样",
+      "text": "分析当前画布的提示词和 KSampler 参数，帮我优化成更高质量的参数组合并直接更新到节点上"
+    }
+  ],
+  "api": {
+    "provider": "openai-compatible",
+    "baseUrl": "",
+    "apiKey": "",
+    "model": "gpt-4o",
+    "temperature": 0.3
+  },
+  "localSubscription": {
+    "engine": "agy",
+    "protocol": "acp",
+    "command": "agy",
+    "model": "",
+    "extraArgs": "",
+    "relayHost": "127.0.0.1",
+    "relayPort": 11434,
+    "relayPath": "/v1",
+    "relayApiKey": "",
+    "relayModel": ""
+  }
+}

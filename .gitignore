@@ -1,0 +1,31 @@
+# Local runtime config, API keys, proxy settings & model cache (NEVER commit)
+data/
+config.json
+models_cache.json
+*.local.json
+
+# Environment & secrets
+.env
+.env.*
+*.key
+*.pem
+*secret*
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+
+# Logs & OS files
+*.log
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Editors / IDEs
+.vscode/
+.idea/
+*.swp

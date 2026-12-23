@@ -1,0 +1,10 @@
+[project]
+name = "comfyui_ai_chat"
+description = "Native ComfyUI AI Chat sidebar plugin for inspecting, building, editing, and running LiteGraph workflows via local CLI subscriptions (Antigravity ACP, Codex, Claude, Gemini) or OpenAI/Anthropic APIs."
+version = "1.0.0"
+license = { file = "LICENSE" }
+dependencies = []
+
+[tool.comfy]
+DisplayName = "ComfyUI AI Chat"
+Icon = ""
