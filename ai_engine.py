@@ -279,6 +279,35 @@ COMFY_TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "manage_comfy_files",
+            "description": "在 ComfyUI 安装目录内执行文件与目录操作（支持任意类型，包括 .safetensors/.ckpt/.onnx/.pt 等大模型文件、工作流与文件夹）：move（移动/重命名）、copy（复制）、mkdir（新建目录）、delete（删除）。每次调用都会在对话内清晰展示每条操作明细，等用户点击确认后才真正执行。支持批量 operations 一次性确认执行。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "summary": {"type": "string", "description": "本次操作的简明中文总结"},
+                    "operations": {
+                        "type": "array",
+                        "description": "待执行的文件/目录操作明细列表",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "action": {"type": "string", "enum": ["move", "copy", "mkdir", "delete"], "description": "操作类型"},
+                                "source": {"type": "string", "description": "源相对路径（相对于 ComfyUI 根目录）"},
+                                "target": {"type": "string", "description": "目标相对路径（move/copy 支持目录或完整文件路径；mkdir 为目录路径）"},
+                                "overwrite": {"type": "boolean", "description": "目标已存在时是否允许覆盖，默认 false"},
+                                "reason": {"type": "string", "description": "该条操作的具体说明"},
+                            },
+                            "required": ["action"],
+                        },
+                    },
+                },
+                "required": ["summary", "operations"],
+            },
+        },
+    },
 ]
 
 TOOL_LABELS = {
@@ -300,10 +329,12 @@ TOOL_LABELS = {
     "read_comfy_file": "读取 ComfyUI 文件",
     "edit_comfy_file": "修改 ComfyUI 插件/配置文件",
     "write_comfy_file": "写入 ComfyUI 文件",
+    "manage_comfy_files": "整理/移动 ComfyUI 文件（需确认）",
 }
 
 WORKSPACE_READ_TOOLS = {"list_comfy_dir", "search_comfy_files", "read_comfy_file"}
-WORKSPACE_WRITE_TOOLS = {"edit_comfy_file", "write_comfy_file"}
+WORKSPACE_CONFIRM_TOOLS = {"manage_comfy_files"}
+WORKSPACE_WRITE_TOOLS = {"edit_comfy_file", "write_comfy_file", "manage_comfy_files"}
 BACKEND_ONLY_TOOLS = {
     "list_comfy_models",
     "search_node_types",
@@ -403,7 +434,7 @@ def build_system_prompt(is_cli_mode=False, graph_snapshot=None, skills_store=Non
 
     if mode == "readwrite":
         lines.append(
-            "7. 【ComfyUI 安装目录读写权限已开启】你可以通过 list_comfy_dir / search_comfy_files / read_comfy_file / edit_comfy_file / write_comfy_file 查看和修改 ComfyUI 安装目录内的插件代码与配置（如 custom_nodes/、extra_model_paths.yaml、user/）。修改任何文件前务必先用 read_comfy_file 读取确认，优先用 edit_comfy_file 精确局部修改；修改 .py 后端插件文件后提醒用户重启 ComfyUI 生效。"
+            "7. 【ComfyUI 安装目录读写与文件整理权限已开启】你可以通过 list_comfy_dir / search_comfy_files / read_comfy_file / edit_comfy_file / write_comfy_file 查看和修改插件代码与配置，并可通过 manage_comfy_files 移动、复制、重命名、新建目录或删除任意文件（包括 .safetensors/.ckpt/.pt/.onnx 等模型文件与工作流）。当需要移动/整理错放的模型或文件时，直接调用 manage_comfy_files 并在 summary 和每项 operation 的 reason 中写清楚源路径、目标路径与原因——界面会自动在对话内弹出确认卡片等待用户点击确认后再执行，无需让用户手动敲 PowerShell 命令。修改 .py 后端插件文件或移动模型后，提醒用户按 R 刷新节点定义或重启 ComfyUI。"
         )
     elif mode == "readonly":
         lines.append(
@@ -1004,6 +1035,171 @@ def execute_backend_comfy_tool(name, args, workspace_access="readwrite"):
             return {"ok": False, "error": str(e)}
 
     return {"ok": False, "error": f"未知后端工具: {name}"}
+
+
+def _format_file_size(num_bytes):
+    try:
+        n = float(num_bytes)
+    except Exception:
+        return ""
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024.0 or unit == "TB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.2f} {unit}"
+        n /= 1024.0
+    return ""
+
+
+_ACTION_LABELS = {
+    "move": "移动",
+    "copy": "复制",
+    "mkdir": "新建目录",
+    "delete": "删除",
+}
+
+
+def _preview_manage_comfy_files(args):
+    ops = args.get("operations")
+    if not isinstance(ops, list) or not ops:
+        return {"ok": False, "error": "operations 不能为空，请至少提供一项具体文件操作"}
+    summary = str(args.get("summary") or "执行 ComfyUI 目录文件操作").strip()
+    preview_ops = []
+    for idx, op in enumerate(ops, 1):
+        if not isinstance(op, dict):
+            return {"ok": False, "error": f"第 {idx} 项操作格式无效"}
+        action = str(op.get("action") or "").strip().lower()
+        if action not in _ACTION_LABELS:
+            return {"ok": False, "error": f"第 {idx} 项不支持的操作类型: {action}（仅支持 move/copy/mkdir/delete）"}
+        src_raw = str(op.get("source") or "").strip()
+        dst_raw = str(op.get("target") or "").strip()
+        overwrite = bool(op.get("overwrite"))
+        reason = str(op.get("reason") or "").strip()
+        warning = ""
+        size_text = ""
+
+        if action == "mkdir":
+            dir_raw = dst_raw or src_raw
+            if not dir_raw:
+                return {"ok": False, "error": f"第 {idx} 项 mkdir 缺少 target 路径"}
+            _, dst_rel = _resolve_comfy_path(dir_raw)
+            src_rel = ""
+        elif action == "delete":
+            if not src_raw:
+                return {"ok": False, "error": f"第 {idx} 项 delete 缺少 source 路径"}
+            src_abs, src_rel = _resolve_comfy_path(src_raw)
+            if not src_rel:
+                return {"ok": False, "error": "禁止删除 ComfyUI 根目录"}
+            dst_rel = ""
+            if not os.path.exists(src_abs):
+                warning = "源文件/目录不存在"
+            elif os.path.isfile(src_abs):
+                size_text = _format_file_size(os.path.getsize(src_abs))
+            else:
+                size_text = "目录"
+        else:
+            if not src_raw or not dst_raw:
+                return {"ok": False, "error": f"第 {idx} 项 {action} 必须同时提供 source 和 target"}
+            src_abs, src_rel = _resolve_comfy_path(src_raw)
+            dst_abs, dst_rel = _resolve_comfy_path(dst_raw)
+            if not src_rel or not dst_rel:
+                return {"ok": False, "error": f"第 {idx} 项路径不能为根目录"}
+            if not os.path.exists(src_abs):
+                warning = "源文件/目录不存在"
+            elif os.path.isfile(src_abs):
+                size_text = _format_file_size(os.path.getsize(src_abs))
+            else:
+                size_text = "目录"
+            final_dst = dst_abs
+            if (os.path.isdir(dst_abs) or dst_raw.endswith(("/", "\\"))) and os.path.basename(src_abs):
+                final_dst = os.path.join(dst_abs, os.path.basename(src_abs))
+                dst_rel = os.path.relpath(final_dst, _get_comfy_root()).replace("\\", "/")
+            if os.path.exists(final_dst) and not overwrite:
+                warning = (warning + "；" if warning else "") + "目标已存在（未开启覆盖）"
+
+        preview_ops.append({
+            "index": idx,
+            "action": action,
+            "actionLabel": _ACTION_LABELS[action],
+            "source": src_rel,
+            "target": dst_rel,
+            "size": size_text,
+            "overwrite": overwrite,
+            "reason": reason,
+            "warning": warning,
+        })
+
+    return {"ok": True, "summary": summary, "operations": preview_ops}
+
+
+def _execute_manage_comfy_files(args):
+    ops = args.get("operations") or []
+    results = []
+    succeeded = 0
+    failed = 0
+    root = _get_comfy_root()
+
+    for idx, op in enumerate(ops, 1):
+        action = str(op.get("action") or "").strip().lower()
+        src_raw = str(op.get("source") or "").strip()
+        dst_raw = str(op.get("target") or "").strip()
+        overwrite = bool(op.get("overwrite"))
+        try:
+            if action == "mkdir":
+                dst_abs, dst_rel = _resolve_comfy_path(dst_raw or src_raw)
+                os.makedirs(dst_abs, exist_ok=True)
+                results.append({"index": idx, "action": action, "ok": True, "target": dst_rel, "message": f"已创建目录 {dst_rel}"})
+                succeeded += 1
+            elif action == "delete":
+                src_abs, src_rel = _resolve_comfy_path(src_raw)
+                if not src_rel:
+                    raise ValueError("禁止删除 ComfyUI 根目录")
+                if not os.path.exists(src_abs):
+                    raise FileNotFoundError(f"路径不存在: {src_rel}")
+                if os.path.isdir(src_abs):
+                    shutil.rmtree(src_abs)
+                else:
+                    os.remove(src_abs)
+                results.append({"index": idx, "action": action, "ok": True, "source": src_rel, "message": f"已删除 {src_rel}"})
+                succeeded += 1
+            elif action in ("move", "copy"):
+                src_abs, src_rel = _resolve_comfy_path(src_raw)
+                dst_abs, _ = _resolve_comfy_path(dst_raw)
+                if not os.path.exists(src_abs):
+                    raise FileNotFoundError(f"源路径不存在: {src_rel}")
+                treat_as_dir = os.path.isdir(dst_abs) or dst_raw.endswith(("/", "\\"))
+                final_dst = os.path.join(dst_abs, os.path.basename(src_abs)) if treat_as_dir else dst_abs
+                final_dst, final_rel = _resolve_comfy_path(os.path.relpath(final_dst, root))
+                os.makedirs(os.path.dirname(final_dst), exist_ok=True)
+                if os.path.exists(final_dst):
+                    if not overwrite:
+                        raise FileExistsError(f"目标已存在且未允许覆盖: {final_rel}")
+                    if os.path.isdir(final_dst):
+                        shutil.rmtree(final_dst)
+                    else:
+                        os.remove(final_dst)
+                if action == "move":
+                    shutil.move(src_abs, final_dst)
+                    msg = f"已移动 {src_rel} -> {final_rel}"
+                else:
+                    if os.path.isdir(src_abs):
+                        shutil.copytree(src_abs, final_dst)
+                    else:
+                        shutil.copy2(src_abs, final_dst)
+                    msg = f"已复制 {src_rel} -> {final_rel}"
+                results.append({"index": idx, "action": action, "ok": True, "source": src_rel, "target": final_rel, "message": msg})
+                succeeded += 1
+            else:
+                raise ValueError(f"不支持的操作: {action}")
+        except Exception as e:
+            results.append({"index": idx, "action": action, "ok": False, "source": src_raw, "target": dst_raw, "error": str(e)})
+            failed += 1
+
+    return {
+        "ok": failed == 0,
+        "succeeded": succeeded,
+        "failed": failed,
+        "results": results,
+        "message": f"文件操作完成：成功 {succeeded} 项" + (f"，失败 {failed} 项" if failed else ""),
+    }
 
 
 def _extract_acp_text(obj):
@@ -1876,6 +2072,16 @@ class ComfyAiChatEngine:
                 "nodeId": None,
                 "payload": {"path": rel_path},
             })
+        elif name == "manage_comfy_files":
+            succ = result.get("succeeded", 0)
+            fail = result.get("failed", 0)
+            turn_outputs.append({
+                "kind": "workflow",
+                "title": args.get("summary") or "ComfyUI 目录文件整理",
+                "subtitle": f"成功 {succ} 项" + (f"，失败 {fail} 项" if fail else ""),
+                "nodeId": None,
+                "payload": result,
+            })
 
     def _workspace_access(self):
         try:
@@ -1899,6 +2105,39 @@ class ComfyAiChatEngine:
                     saved = self.skills_store.save_user_skill(args)
                     result = {"ok": True, "skill": saved, "message": f"已保存技能 {saved['command']}"}
                     await emit({"type": "skill_saved", "skill": saved})
+            elif name in WORKSPACE_CONFIRM_TOOLS:
+                access = self._workspace_access()
+                if access != "readwrite":
+                    result = {"ok": False, "error": "当前 ComfyUI 目录写入权限未开启，请在插件设置中切换为「完全读写」后再试"}
+                else:
+                    preview = _preview_manage_comfy_files(args)
+                    if not preview.get("ok"):
+                        result = preview
+                    else:
+                        call_id = f"cfm_{uuid.uuid4().hex[:10]}"
+                        loop = asyncio.get_running_loop()
+                        fut = loop.create_future()
+                        self.pending_tool_futures[call_id] = fut
+                        await emit(
+                            {
+                                "type": "tool_confirm_request",
+                                "callId": call_id,
+                                "tool": name,
+                                "summary": preview["summary"],
+                                "operations": preview["operations"],
+                            }
+                        )
+                        try:
+                            decision = await asyncio.wait_for(fut, timeout=300.0)
+                        except asyncio.TimeoutError:
+                            self.pending_tool_futures.pop(call_id, None)
+                            decision = {"approved": False, "reason": "等待确认超时（5 分钟）"}
+                        approved = bool(isinstance(decision, dict) and decision.get("approved"))
+                        if not approved:
+                            reason = (decision.get("reason") if isinstance(decision, dict) else None) or "用户取消了本次文件操作"
+                            result = {"ok": False, "cancelled": True, "error": reason}
+                        else:
+                            result = _execute_manage_comfy_files(args)
             elif name in BACKEND_ONLY_TOOLS:
                 result = execute_backend_comfy_tool(name, args, workspace_access=self._workspace_access())
             else:

@@ -1622,3 +1622,201 @@ mark.af-find-hit {
   color: var(--t3-accent);
   flex-shrink: 0;
 }
+
+/* Code Block Header + Copy Button */
+.af-code-block {
+  margin: 8px 0;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: #101014;
+  overflow: hidden;
+}
+.af-code-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  background: rgba(255, 255, 255, 0.04);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+.af-code-lang {
+  font-family: var(--t3-mono);
+  font-size: 11px;
+  color: var(--t3-muted);
+  text-transform: lowercase;
+}
+.af-code-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--t3-text);
+  font-family: var(--t3-font);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: background 0.14s, border-color 0.14s, color 0.14s;
+}
+.af-code-copy-btn:hover {
+  background: rgba(255, 255, 255, 0.14);
+  border-color: rgba(255, 255, 255, 0.24);
+  color: #fff;
+}
+.af-code-copy-btn.copied {
+  background: rgba(52, 211, 153, 0.16);
+  border-color: rgba(52, 211, 153, 0.5);
+  color: var(--t3-green);
+}
+.af-code-copy-btn svg {
+  width: 13px;
+  height: 13px;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.af-code-block pre {
+  margin: 0 !important;
+  border: none !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  padding: 10px 12px;
+  overflow-x: auto;
+}
+
+/* Inline File Operation Confirmation Card */
+.af-confirm-card {
+  margin: 8px 0 10px;
+  padding: 12px 13px;
+  border-radius: 12px;
+  background: #1b1c22;
+  border: 1px solid rgba(251, 191, 36, 0.35);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.32);
+}
+.af-confirm-card.approved {
+  border-color: rgba(52, 211, 153, 0.38);
+}
+.af-confirm-card.rejected {
+  border-color: rgba(255, 255, 255, 0.12);
+  opacity: 0.78;
+}
+.af-confirm-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.af-confirm-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(251, 191, 36, 0.16);
+  color: var(--t3-amber);
+}
+.af-confirm-card.approved .af-confirm-badge {
+  background: rgba(52, 211, 153, 0.16);
+  color: var(--t3-green);
+}
+.af-confirm-card.rejected .af-confirm-badge {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--t3-muted);
+}
+.af-confirm-summary {
+  font-size: 13px;
+  font-weight: 600;
+  color: #f4f4f6;
+  margin-bottom: 8px;
+}
+.af-confirm-ops {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.af-confirm-op {
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.af-confirm-op-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 2px;
+}
+.af-op-tag {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(96, 165, 250, 0.18);
+  color: var(--t3-accent);
+}
+.af-op-tag.delete {
+  background: rgba(248, 113, 113, 0.18);
+  color: var(--t3-red);
+}
+.af-op-size {
+  font-size: 11px;
+  color: var(--t3-dim);
+  font-family: var(--t3-mono);
+}
+.af-op-path {
+  font-family: var(--t3-mono);
+  font-size: 11.5px;
+  color: #e4e4e7;
+  word-break: break-all;
+}
+.af-op-arrow {
+  color: var(--t3-amber);
+  margin: 0 4px;
+}
+.af-op-reason {
+  font-size: 11.5px;
+  color: var(--t3-muted);
+  margin-top: 2px;
+}
+.af-op-warn {
+  font-size: 11px;
+  color: var(--t3-amber);
+  margin-top: 2px;
+}
+.af-confirm-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.af-confirm-btn {
+  padding: 6px 13px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  border: 1px solid transparent;
+  transition: all 0.14s;
+}
+.af-confirm-btn.approve {
+  background: var(--t3-accent);
+  color: #0b101b;
+}
+.af-confirm-btn.approve:hover {
+  filter: brightness(1.08);
+}
+.af-confirm-btn.reject {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.14);
+  color: var(--t3-text);
+}
+.af-confirm-btn.reject:hover {
+  background: rgba(255, 255, 255, 0.12);
+}

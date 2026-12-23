@@ -99,9 +99,18 @@ function formatTokens(n) {
 function renderMarkdown(raw, highlightQuery = "") {
   const escaped = escapeHtml(raw || "");
   const blocks = [];
-  const withBlocks = escaped.replace(/```([\w-]*)[\r\n]([\s\S]*?)```/g, (_, _lang, code) => {
+  const withBlocks = escaped.replace(/```([\w-]*)[\r\n]([\s\S]*?)```/g, (_, lang, code) => {
     const idx = blocks.length;
-    blocks.push(`<pre><code>${code.trim()}</code></pre>`);
+    const langLabel = (lang || "text").trim();
+    blocks.push(
+      `<div class="af-code-block">` +
+        `<div class="af-code-header">` +
+          `<span class="af-code-lang">${escapeHtml(langLabel)}</span>` +
+          `<button type="button" class="af-code-copy-btn" data-copy-code="1" title="复制代码">${ICONS.copy}<span>复制</span></button>` +
+        `</div>` +
+        `<pre><code>${code.trim()}</code></pre>` +
+      `</div>`
+    );
     return `@@CB_${idx}@@`;
   });
 
@@ -1066,6 +1075,57 @@ function renderMessages() {
       const statsOpen = state.activePopover === `stats:${m.id}`;
       const statsPop = statsOpen ? renderStatsPopover(m) : "";
 
+      const approvals = Array.isArray(m.approvals) ? m.approvals : [];
+      const approvalsHtml = approvals
+        .map((ap) => {
+          const st = ap.status || "pending";
+          const badge = st === "approved" ? "已确认执行" : st === "rejected" ? "已取消" : "等待你的确认";
+          const opsHtml = (ap.operations || [])
+            .map((op) => {
+              const tagCls = op.action === "delete" ? "delete" : "";
+              const pathHtml =
+                op.action === "mkdir"
+                  ? `<span class="af-op-path">${escapeHtml(op.target || op.source)}</span>`
+                  : op.action === "delete"
+                  ? `<span class="af-op-path">${escapeHtml(op.source)}</span>`
+                  : `<span class="af-op-path">${escapeHtml(op.source)}</span><span class="af-op-arrow">→</span><span class="af-op-path">${escapeHtml(op.target)}</span>`;
+              return `
+                <div class="af-confirm-op">
+                  <div class="af-confirm-op-top">
+                    <span class="af-op-tag ${tagCls}">${escapeHtml(op.actionLabel || op.action)}</span>
+                    ${op.size ? `<span class="af-op-size">${escapeHtml(op.size)}</span>` : ""}
+                    ${op.overwrite ? `<span class="af-op-size">允许覆盖</span>` : ""}
+                  </div>
+                  <div>${pathHtml}</div>
+                  ${op.reason ? `<div class="af-op-reason">${escapeHtml(op.reason)}</div>` : ""}
+                  ${op.warning ? `<div class="af-op-warn">⚠ ${escapeHtml(op.warning)}</div>` : ""}
+                </div>
+              `;
+            })
+            .join("");
+          return `
+            <div class="af-confirm-card ${st}">
+              <div class="af-confirm-head">
+                <span class="af-confirm-badge">${badge}</span>
+                <span class="af-op-size">共 ${(ap.operations || []).length} 项操作</span>
+              </div>
+              <div class="af-confirm-summary">${escapeHtml(ap.summary || "文件操作确认")}</div>
+              <div class="af-confirm-ops">${opsHtml}</div>
+              ${
+                st === "pending"
+                  ? `
+                    <div class="af-confirm-actions">
+                      <button type="button" class="af-confirm-btn approve" data-confirm-call="${escapeHtml(ap.callId)}" data-confirm-ok="1">确认执行</button>
+                      <button type="button" class="af-confirm-btn reject" data-confirm-call="${escapeHtml(ap.callId)}" data-confirm-ok="0">取消</button>
+                    </div>
+                  `
+                  : ""
+              }
+            </div>
+          `;
+        })
+        .join("");
+
       return `
         <div class="af-turn-assistant ${m.bookmarked ? "bookmarked" : ""}" data-msg-id="${escapeHtml(m.id)}">
           ${
@@ -1086,6 +1146,7 @@ function renderMessages() {
               `
               : ""
           }
+          ${approvalsHtml}
           ${m.content ? `<div class="af-assistant-body">${renderMarkdown(m.content, q)}</div>` : ""}
           ${outputsHtml}
           ${
@@ -2282,6 +2343,17 @@ async function sendPrompt(overrideText = null, extraOpts = {}) {
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ callId: ev.callId, result: toolRes })
           });
+        } else if (ev.type === "tool_confirm_request") {
+          if (!Array.isArray(asstMsg.approvals)) asstMsg.approvals = [];
+          asstMsg.approvals.push({
+            callId: ev.callId,
+            tool: ev.tool,
+            summary: ev.summary || "请确认以下文件操作",
+            operations: Array.isArray(ev.operations) ? ev.operations : [],
+            status: "pending"
+          });
+          renderMessages();
+          dom.messages.scrollTop = dom.messages.scrollHeight;
         } else if (ev.type === "ai_turn_metrics") {
           asstMsg.metrics = ev.metrics;
           asstMsg.outputs = Array.isArray(ev.outputs) ? ev.outputs : [];
@@ -2936,7 +3008,56 @@ function bindEvents() {
     }
   });
 
-  dom.messages.addEventListener("click", (e) => {
+  dom.messages.addEventListener("click", async (e) => {
+    const copyCodeBtn = e.target.closest("[data-copy-code]");
+    if (copyCodeBtn) {
+      e.stopPropagation();
+      const codeEl = copyCodeBtn.closest(".af-code-block")?.querySelector("pre code");
+      const text = codeEl ? codeEl.textContent || "" : "";
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(text);
+        } else {
+          const ta = document.createElement("textarea");
+          ta.value = text;
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand("copy");
+          document.body.removeChild(ta);
+        }
+        copyCodeBtn.classList.add("copied");
+        copyCodeBtn.innerHTML = `${ICONS.check}<span>已复制</span>`;
+        setTimeout(() => {
+          copyCodeBtn.classList.remove("copied");
+          copyCodeBtn.innerHTML = `${ICONS.copy}<span>复制</span>`;
+        }, 1500);
+      } catch {
+        showToast("复制失败，请手动选中复制");
+      }
+      return;
+    }
+    const confirmBtn = e.target.closest("[data-confirm-call]");
+    if (confirmBtn) {
+      e.stopPropagation();
+      const callId = confirmBtn.dataset.confirmCall;
+      const approved = confirmBtn.dataset.confirmOk === "1";
+      const session = getActiveSession();
+      for (const m of session.messages || []) {
+        const hit = (m.approvals || []).find((a) => a.callId === callId);
+        if (hit && hit.status === "pending") {
+          hit.status = approved ? "approved" : "rejected";
+        }
+      }
+      renderMessages();
+      await api.fetchApi(`${API_PREFIX}/tool_result`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ callId, result: { approved } })
+      }).catch(() => {});
+      return;
+    }
     const wfPill = e.target.closest("[data-focus-wf-name]");
     if (wfPill) {
       focusWorkflowTab(wfPill.dataset.focusWfKey || "", wfPill.dataset.focusWfPath || "", wfPill.dataset.focusWfName || "");
