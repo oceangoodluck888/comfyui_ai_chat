@@ -18,6 +18,12 @@ DEFAULT_CONFIG = {
     "contextLimit": 200000,
     "proxyUrl": "",
     "workspaceAccess": "readwrite",
+    "modelSources": {
+        "hfEndpoint": "https://huggingface.co",
+        "hfToken": "",
+        "civitaiApiKey": "",
+        "customMirrors": [],
+    },
     "promptMacros": DEFAULT_PROMPT_MACROS,
     "api": {
         "provider": "openai-compatible",

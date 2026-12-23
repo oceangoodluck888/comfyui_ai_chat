@@ -4,6 +4,12 @@
   "contextLimit": 200000,
   "proxyUrl": "",
   "workspaceAccess": "readwrite",
+  "modelSources": {
+    "hfEndpoint": "https://huggingface.co",
+    "hfToken": "",
+    "civitaiApiKey": "",
+    "customMirrors": []
+  },
   "promptMacros": [
     {
       "name": "hd",

@@ -792,10 +792,29 @@ function buildUI() {
       <div class="af-field">
         <label>ComfyUI 安装目录访问权限（修改前自动生成 .bak 备份）</label>
         <select id="af-set-workspace-access">
-          <option value="readwrite">读写模式（允许查看并修改插件文件与配置）</option>
+          <option value="readwrite">读写模式（允许查看、修改、整理文件与确认后下载/安装）</option>
           <option value="readonly">只读模式（仅允许浏览目录、读源码与查日志）</option>
           <option value="disabled">关闭（仅操作画布与模型，不访问目录文件）</option>
         </select>
+      </div>
+      <div class="af-field">
+        <label>Hugging Face 地址（可一键切换国内 HF-Mirror 镜像）</label>
+        <div class="af-input-row">
+          <input id="af-set-hf-endpoint" type="text" placeholder="https://huggingface.co 或 https://hf-mirror.com" />
+          <button id="af-set-hf-mirror-btn" type="button" class="af-fetch-btn">切换国内镜像</button>
+        </div>
+      </div>
+      <div class="af-field">
+        <label>Hugging Face Token（可选，用于受限/需同意协议的模型）</label>
+        <input id="af-set-hf-token" type="password" placeholder="hf_..." />
+      </div>
+      <div class="af-field">
+        <label>Civitai API Key（可选，用于 C 站模型直链下载）</label>
+        <input id="af-set-civitai-key" type="password" placeholder="可选填写 Civitai API Key" />
+      </div>
+      <div class="af-field">
+        <label>自定义模型站点 / 清单链接（可选，每行一个）</label>
+        <textarea id="af-set-custom-mirrors" rows="3" placeholder="例如自定义 HF 镜像站、私有模型库或 model-list.json 链接，每行一个" style="width:100%;background:var(--t3-surface-2);color:var(--t3-text);border:1px solid var(--t3-border-strong);border-radius:8px;padding:7px 9px;font-size:12px;font-family:var(--t3-mono);resize:vertical;"></textarea>
       </div>
       <div class="af-settings-footer">
         <button id="af-set-cancel" class="af-btn-secondary">取消</button>
@@ -2452,6 +2471,11 @@ function openSettingsModal() {
   q("#af-set-effort").value = cfg.effort || "medium";
   q("#af-set-ctx-limit").value = cfg.contextLimit || 200000;
   q("#af-set-workspace-access").value = cfg.workspaceAccess || "readwrite";
+  const ms = cfg.modelSources || {};
+  q("#af-set-hf-endpoint").value = ms.hfEndpoint || "https://huggingface.co";
+  q("#af-set-hf-token").value = ms.hfToken || "";
+  q("#af-set-civitai-key").value = ms.civitaiApiKey || "";
+  q("#af-set-custom-mirrors").value = Array.isArray(ms.customMirrors) ? ms.customMirrors.join("\n") : "";
 
   const loadLocalModelsInModal = async (refresh = false) => {
     const btn = q("#af-set-local-fetch");
@@ -3136,14 +3160,32 @@ function bindEvents() {
   });
 
   dom.backdrop.querySelector("#af-set-cancel").onclick = () => dom.backdrop.classList.remove("open");
+  const hfMirrorBtn = dom.backdrop.querySelector("#af-set-hf-mirror-btn");
+  if (hfMirrorBtn) {
+    hfMirrorBtn.onclick = () => {
+      const inp = dom.backdrop.querySelector("#af-set-hf-endpoint");
+      const cur = (inp.value || "").trim().toLowerCase();
+      inp.value = cur.includes("hf-mirror.com") ? "https://huggingface.co" : "https://hf-mirror.com";
+    };
+  }
   dom.backdrop.querySelector("#af-set-save").onclick = async () => {
     const q = (id) => dom.backdrop.querySelector(id);
+    const customMirrors = (q("#af-set-custom-mirrors").value || "")
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
     await patchConfig({
       aiMode: q("#af-set-mode").value,
       effort: q("#af-set-effort").value,
       contextLimit: Number(q("#af-set-ctx-limit").value) || 200000,
       workspaceAccess: q("#af-set-workspace-access").value,
       proxyUrl: q("#af-set-proxy").value.trim(),
+      modelSources: {
+        hfEndpoint: q("#af-set-hf-endpoint").value.trim() || "https://huggingface.co",
+        hfToken: q("#af-set-hf-token").value.trim(),
+        civitaiApiKey: q("#af-set-civitai-key").value.trim(),
+        customMirrors
+      },
       localSubscription: {
         engine: q("#af-set-engine").value,
         protocol: q("#af-set-protocol").value,

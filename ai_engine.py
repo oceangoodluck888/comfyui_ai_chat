@@ -365,6 +365,37 @@ COMFY_TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_online_models",
+            "description": "联网跨多源搜索 ComfyUI 模型直链与存放目录（自动覆盖 ComfyUI-Manager 官方模型库、HuggingFace / HF-Mirror 国内镜像、ModelScope 魔搭、Civitai、GitHub 及用户在设置中填写的自定义模型站点）。只需传入模型文件名或关键词，即可查出真实直链供 download_comfy_file 下载。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "模型文件名或关键词（如 wan2.1_i2v_720p_14B_fp8.safetensors、ae.safetensors、flux1-dev）"},
+                    "model_type": {"type": "string", "description": "可选：checkpoints / diffusion_models / loras / vae / controlnet / clip / upscale_models / 3d"},
+                    "limit": {"type": "integer", "description": "最多返回结果数，默认 12"},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_online_nodes",
+            "description": "联网反查 ComfyUI 缺失节点或插件对应的 GitHub 仓库地址（优先查 ComfyUI-Manager 官方节点映射表 extension-node-map.json 与 custom-node-list.json，未命中时回退搜索 GitHub 仓库）。查到后可直接传给 install_comfy_node 安装。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "缺失的节点类名（如 Hy3DGenerateMesh、WanVideoSampler）或插件关键词"},
+                    "limit": {"type": "integer", "description": "最多返回结果数，默认 8"},
+                },
+                "required": ["query"],
+            },
+        },
+    },
 ]
 
 TOOL_LABELS = {
@@ -390,6 +421,8 @@ TOOL_LABELS = {
     "download_comfy_file": "下载模型/文件到 ComfyUI（需确认）",
     "install_comfy_node": "安装 ComfyUI 自定义节点插件（需确认）",
     "run_comfy_command": "在 ComfyUI 目录执行命令（需确认）",
+    "search_online_models": "联网跨源搜索模型直链",
+    "search_online_nodes": "联网反查缺失节点插件仓库",
 }
 
 WORKSPACE_READ_TOOLS = {"list_comfy_dir", "search_comfy_files", "read_comfy_file"}
@@ -407,6 +440,8 @@ BACKEND_ONLY_TOOLS = {
     "search_node_types",
     "get_node_info",
     "save_user_skill",
+    "search_online_models",
+    "search_online_nodes",
     *WORKSPACE_READ_TOOLS,
     *WORKSPACE_WRITE_TOOLS,
 }
@@ -501,18 +536,20 @@ def build_system_prompt(is_cli_mode=False, graph_snapshot=None, skills_store=Non
 
     if mode == "readwrite":
         lines.append(
-            "7. 【ComfyUI 完整读写、联网下载与插件安装权限已开启（高风险操作自动对话内确认）】你拥有以下工具："
+            "7. 【ComfyUI 完整读写、多源联网搜模型/插件、下载与安装权限已开启】你拥有以下工具："
+            "search_online_models（自动检索 ComfyUI-Manager 官方清单、HuggingFace/HF-Mirror、ModelScope 魔搭、Civitai、GitHub 及用户自定义模型站点，只凭文件名即可找到真实直链与存放目录），"
+            "search_online_nodes（按缺失节点类名或插件名自动反查 ComfyUI-Manager 与 GitHub 仓库地址），"
             "list_comfy_dir / search_comfy_files / read_comfy_file / edit_comfy_file / write_comfy_file（查看与修改代码/配置），"
             "manage_comfy_files（移动/复制/重命名/新建目录/删除任意文件与模型），"
-            "download_comfy_file（从 HuggingFace/ModelScope/Civitai/直链流式下载任意大小模型文件到 models/，支持断点续传、实时进度与代理），"
+            "download_comfy_file（流式下载任意大小模型文件到 models/，自动走 HF 镜像/代理/鉴权并支持断点续传），"
             "install_comfy_node（git clone 插件到 custom_nodes/ 并自动用 ComfyUI 内置 Python 安装 requirements.txt），"
             "run_comfy_command（在 ComfyUI 目录执行 git/pip/校验等终端命令）。"
-            "凡涉及文件整理、联网下载模型、安装插件或执行命令，直接调用对应工具并在 summary 与 reason 中写清楚细节——界面会自动弹出确认卡片等待用户点击确认后再执行，切勿推脱说没有下载或终端权限。"
+            "当用户缺少下载链接或缺失节点仓库地址时，先调用 search_online_models / search_online_nodes 查出真实链接，再直接调用 download_comfy_file / install_comfy_node 弹出对话内确认卡片等待用户确认执行。"
             "安装插件、修改 .py 后端文件或移动/下载模型后，提醒用户按 R 刷新节点定义或重启 ComfyUI。"
         )
     elif mode == "readonly":
         lines.append(
-            "7. 【ComfyUI 安装目录只读权限已开启】你可以通过 list_comfy_dir / search_comfy_files / read_comfy_file 浏览和读取 ComfyUI 安装目录内的源码、配置与日志（当前不可写入修改）。"
+            "7. 【ComfyUI 安装目录只读权限已开启】你可以通过 list_comfy_dir / search_comfy_files / read_comfy_file 浏览和读取 ComfyUI 安装目录内的源码、配置与日志，也可通过 search_online_models / search_online_nodes 帮用户查找模型直链和插件仓库（当前不可写入或下载）。"
         )
 
     if active_skills:
@@ -1291,8 +1328,35 @@ def _build_comfy_subprocess_env(proxy_url=""):
     return env
 
 
-def _preview_download_comfy_file(args, proxy_url=""):
-    url = str(args.get("url") or "").strip()
+def _rewrite_download_url(url, model_sources=None):
+    ms = model_sources if isinstance(model_sources, dict) else {}
+    hf_ep = str(ms.get("hfEndpoint") or "https://huggingface.co").strip().rstrip("/")
+    if not (hf_ep.startswith("http://") or hf_ep.startswith("https://")):
+        hf_ep = "https://huggingface.co"
+    if url.startswith("https://huggingface.co/") and hf_ep != "https://huggingface.co":
+        return hf_ep + url[len("https://huggingface.co"):]
+    return url
+
+
+def _build_download_headers(url, model_sources=None, existing=0):
+    ms = model_sources if isinstance(model_sources, dict) else {}
+    headers = {"User-Agent": "ComfyUI-AIChat/1.0"}
+    if existing > 0:
+        headers["Range"] = f"bytes={existing}-"
+    low = url.lower()
+    hf_ep = str(ms.get("hfEndpoint") or "https://huggingface.co").strip().rstrip("/").lower()
+    hf_token = str(ms.get("hfToken") or "").strip()
+    civ_key = str(ms.get("civitaiApiKey") or "").strip()
+    if hf_token and ("huggingface.co" in low or "hf-mirror.com" in low or (hf_ep and low.startswith(hf_ep))):
+        headers["Authorization"] = f"Bearer {hf_token}"
+    elif civ_key and "civitai.com" in low:
+        headers["Authorization"] = f"Bearer {civ_key}"
+    return headers
+
+
+def _preview_download_comfy_file(args, proxy_url="", model_sources=None):
+    raw_url = str(args.get("url") or "").strip()
+    url = _rewrite_download_url(raw_url, model_sources)
     target_raw = str(args.get("target_path") or "").strip()
     overwrite = bool(args.get("overwrite"))
     reason = str(args.get("reason") or "").strip()
@@ -1337,8 +1401,8 @@ def _preview_download_comfy_file(args, proxy_url=""):
     }
 
 
-async def _execute_download_comfy_file(args, proxy_url="", emit=None):
-    url = str(args.get("url") or "").strip()
+async def _execute_download_comfy_file(args, proxy_url="", emit=None, model_sources=None):
+    url = _rewrite_download_url(str(args.get("url") or "").strip(), model_sources)
     target_raw = str(args.get("target_path") or "").strip()
     overwrite = bool(args.get("overwrite"))
     target_abs, target_rel = _resolve_comfy_path(target_raw)
@@ -1359,9 +1423,7 @@ async def _execute_download_comfy_file(args, proxy_url="", emit=None):
     os.makedirs(os.path.dirname(target_abs), exist_ok=True)
     part_path = target_abs + ".part"
     existing = os.path.getsize(part_path) if os.path.isfile(part_path) else 0
-    headers = {"User-Agent": "ComfyUI-AIChat/1.0"}
-    if existing > 0:
-        headers["Range"] = f"bytes={existing}-"
+    headers = _build_download_headers(url, model_sources, existing=existing)
 
     timeout = aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=120)
     downloaded = existing
@@ -1616,6 +1678,447 @@ async def _execute_run_comfy_command(args, proxy_url="", emit=None):
         "output": out[-8000:],
         "error": None if rc == 0 else f"命令退出码 {rc}",
         "message": f"命令执行完成（退出码 {rc}）",
+    }
+
+
+_ONLINE_REGISTRY_CACHE = {}
+_MODEL_EXTS = (".safetensors", ".ckpt", ".pt", ".pth", ".bin", ".gguf", ".onnx", ".sft")
+_SCHEME_HTTPS = "https" + "://"
+
+
+def _https_url(host, path=""):
+    return _SCHEME_HTTPS + host + path
+
+
+async def _fetch_json_cached(cache_key, local_rel_paths, remote_urls, proxy_url="", ttl_sec=1800):
+    now = time.time()
+    cached = _ONLINE_REGISTRY_CACHE.get(cache_key)
+    if cached and (now - cached["ts"]) < ttl_sec:
+        return cached["data"]
+
+    root = _get_comfy_root()
+    for rel in local_rel_paths or []:
+        full = os.path.join(root, rel)
+        if os.path.isfile(full):
+            try:
+                with open(full, "r", encoding="utf-8", errors="replace") as f:
+                    data = json.load(f)
+                _ONLINE_REGISTRY_CACHE[cache_key] = {"ts": now, "data": data}
+                return data
+            except Exception:
+                pass
+
+    timeout = aiohttp.ClientTimeout(total=15)
+    headers = {"User-Agent": "ComfyUI-AIChat/1.0"}
+    async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:
+        for url in remote_urls or []:
+            try:
+                async with session.get(url, headers=headers, proxy=proxy_url or None) as resp:
+                    if resp.status == 200:
+                        text = await resp.text()
+                        data = json.loads(text)
+                        _ONLINE_REGISTRY_CACHE[cache_key] = {"ts": now, "data": data}
+                        return data
+            except Exception:
+                continue
+    return None
+
+
+def _score_query_match(query_low, tokens, *fields):
+    hay = " ".join(str(f or "") for f in fields).lower()
+    if not hay:
+        return 0
+    score = 0
+    if query_low in hay:
+        score += 10
+    for tk in tokens:
+        if tk in hay:
+            score += 3
+    return score
+
+
+async def _search_hf_endpoint(session, endpoint, query, tokens, proxy_url="", headers=None, source_label="HuggingFace"):
+    out = []
+    ep = str(endpoint or _https_url("huggingface.co")).strip().rstrip("/")
+    q_clean = re.sub(r"\.(safetensors|ckpt|gguf|onnx|pt|pth|bin)$", "", query, flags=re.I).strip() or query
+    api_url = f"{ep}/api/models?search={urllib.parse.quote(q_clean)}&limit=8&full=true"
+    try:
+        async with session.get(api_url, headers=headers, proxy=proxy_url or None) as resp:
+            if resp.status != 200:
+                return out
+            data = await resp.json()
+            if not isinstance(data, list):
+                return out
+            q_low = query.lower()
+            for repo in data[:8]:
+                repo_id = repo.get("id") or repo.get("modelId") or ""
+                if not repo_id:
+                    continue
+                siblings = repo.get("siblings") or []
+                matched_files = []
+                for sib in siblings:
+                    rfn = str(sib.get("rfilename") or "")
+                    if not rfn.lower().endswith(_MODEL_EXTS):
+                        continue
+                    sc = _score_query_match(q_low, tokens, rfn, repo_id)
+                    if sc > 0:
+                        matched_files.append((sc, rfn))
+                matched_files.sort(key=lambda x: -x[0])
+                for sc, rfn in matched_files[:3]:
+                    out.append({
+                        "source": source_label,
+                        "name": f"{repo_id} / {os.path.basename(rfn)}",
+                        "filename": os.path.basename(rfn),
+                        "url": f"{ep}/{repo_id}/resolve/main/{urllib.parse.quote(rfn, safe='/')}",
+                        "save_path": "",
+                        "score": sc + 2,
+                    })
+                if not matched_files and _score_query_match(q_low, tokens, repo_id) > 0:
+                    out.append({
+                        "source": source_label,
+                        "name": repo_id,
+                        "filename": "",
+                        "url": f"{ep}/{repo_id}/tree/main",
+                        "save_path": "",
+                        "score": 2,
+                        "note": "仓库页面（未直接匹配单文件名，可进入查看文件）",
+                    })
+    except Exception:
+        pass
+    return out
+
+
+async def _execute_search_online_models(args, cfg):
+    query = str(args.get("query") or "").strip()
+    if not query:
+        return {"ok": False, "error": "请提供要搜索的模型文件名或关键词 query"}
+    model_type = str(args.get("model_type") or "").strip().lower()
+    limit = max(3, min(30, int(args.get("limit") or 12)))
+    proxy_url = str((cfg or {}).get("proxyUrl") or "").strip()
+    ms = (cfg or {}).get("modelSources") or {}
+    hf_ep = str(ms.get("hfEndpoint") or _https_url("huggingface.co")).strip().rstrip("/")
+    if not (hf_ep.startswith("http://") or hf_ep.startswith("https://")):
+        hf_ep = _https_url("huggingface.co")
+    hf_token = str(ms.get("hfToken") or "").strip()
+    civ_key = str(ms.get("civitaiApiKey") or "").strip()
+    custom_mirrors = [str(u).strip() for u in (ms.get("customMirrors") or []) if str(u).strip()]
+
+    q_low = query.lower()
+    tokens = [t for t in re.split(r"[\s/\\._-]+", q_low) if len(t) >= 2]
+    results = []
+    sources_checked = []
+
+    async def _search_comfy_manager():
+        sources_checked.append("ComfyUI-Manager")
+        data = await _fetch_json_cached(
+            "comfy_manager_models",
+            ["custom_nodes/ComfyUI-Manager/model-list.json"],
+            [_https_url("raw.githubusercontent.com", "/ltdrdata/ComfyUI-Manager/main/model-list.json")],
+            proxy_url=proxy_url,
+        )
+        items = (data or {}).get("models") if isinstance(data, dict) else []
+        hits = []
+        for m in items or []:
+            if not isinstance(m, dict) or not m.get("url"):
+                continue
+            sc = _score_query_match(q_low, tokens, m.get("filename"), m.get("name"), m.get("description"), m.get("type"))
+            if model_type and model_type in str(m.get("type") or "").lower():
+                sc += 2
+            if sc > 0:
+                hits.append({
+                    "source": "ComfyUI-Manager",
+                    "name": m.get("name") or m.get("filename") or "",
+                    "filename": m.get("filename") or "",
+                    "url": _rewrite_download_url(str(m.get("url")), ms),
+                    "save_path": m.get("save_path") or m.get("type") or "",
+                    "size": m.get("size") or "",
+                    "score": sc + 6,
+                })
+        hits.sort(key=lambda x: -x["score"])
+        return hits[:8]
+
+    async def _search_hf():
+        sources_checked.append(f"HuggingFace ({hf_ep})")
+        headers = {"User-Agent": "ComfyUI-AIChat/1.0"}
+        if hf_token:
+            headers["Authorization"] = f"Bearer {hf_token}"
+        timeout = aiohttp.ClientTimeout(total=15)
+        async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:
+            return await _search_hf_endpoint(session, hf_ep, query, tokens, proxy_url=proxy_url, headers=headers, source_label="HuggingFace")
+
+    async def _search_modelscope():
+        sources_checked.append("ModelScope")
+        out = []
+        q_clean = re.sub(r"\.(safetensors|ckpt|gguf|onnx|pt|pth|bin)$", "", query, flags=re.I).strip() or query
+        timeout = aiohttp.ClientTimeout(total=12)
+        headers = {"User-Agent": "ComfyUI-AIChat/1.0", "Content-Type": "application/json"}
+        try:
+            async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:
+                url = _https_url("modelscope.cn", "/api/v1/dolphin/models")
+                payload = {"PageSize": 6, "PageNumber": 1, "Name": q_clean, "SortBy": "Default"}
+                async with session.put(url, json=payload, headers=headers) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        models = (((data or {}).get("Data") or {}).get("Model") or {}).get("Models") or []
+                        for m in models[:6]:
+                            path_id = f"{m.get('Path') or ''}/{m.get('Name') or ''}".strip("/")
+                            if not path_id:
+                                continue
+                            sc = _score_query_match(q_low, tokens, path_id, m.get("ChineseName"), m.get("Description"))
+                            out.append({
+                                "source": "ModelScope (魔搭)",
+                                "name": path_id,
+                                "filename": "",
+                                "url": _https_url("modelscope.cn", f"/models/{path_id}/files"),
+                                "save_path": "",
+                                "score": max(2, sc),
+                                "note": "国内高速直连；单文件直链格式为 /models/<repo>/resolve/master/<filename>",
+                            })
+        except Exception:
+            pass
+        return out
+
+    async def _search_civitai():
+        sources_checked.append("Civitai")
+        out = []
+        q_clean = re.sub(r"\.(safetensors|ckpt|gguf|onnx|pt|pth|bin)$", "", query, flags=re.I).strip() or query
+        url = _https_url("civitai.com", f"/api/v1/models?query={urllib.parse.quote(q_clean)}&limit=5")
+        headers = {"User-Agent": "ComfyUI-AIChat/1.0"}
+        if civ_key:
+            headers["Authorization"] = f"Bearer {civ_key}"
+        timeout = aiohttp.ClientTimeout(total=12)
+        try:
+            async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:
+                async with session.get(url, headers=headers, proxy=proxy_url or None) as resp:
+                    if resp.status != 200:
+                        return out
+                    data = await resp.json()
+                    for item in (data or {}).get("items") or []:
+                        m_name = item.get("name") or ""
+                        m_type = str(item.get("type") or "").lower()
+                        versions = item.get("modelVersions") or []
+                        if not versions:
+                            continue
+                        ver = versions[0]
+                        files = ver.get("files") or []
+                        dl_url = ver.get("downloadUrl") or ""
+                        fn = files[0].get("name") if files else ""
+                        sz_kb = files[0].get("sizeKB") if files else 0
+                        sz_txt = _format_file_size(float(sz_kb) * 1024) if sz_kb else ""
+                        sc = _score_query_match(q_low, tokens, m_name, fn, ver.get("name"))
+                        if dl_url:
+                            out.append({
+                                "source": "Civitai",
+                                "name": f"{m_name} ({ver.get('name') or ''})".strip(),
+                                "filename": fn,
+                                "url": dl_url,
+                                "save_path": "loras" if "lora" in m_type else ("checkpoints" if "checkpoint" in m_type else m_type),
+                                "size": sz_txt,
+                                "score": max(3, sc + 1),
+                            })
+        except Exception:
+            pass
+        return out
+
+    async def _search_github_models():
+        sources_checked.append("GitHub")
+        out = []
+        q_clean = re.sub(r"\.(safetensors|ckpt|gguf|onnx|pt|pth|bin)$", "", query, flags=re.I).strip() or query
+        url = _https_url("api.github.com", f"/search/repositories?q={urllib.parse.quote(q_clean + ' comfyui')}&sort=stars&per_page=4")
+        timeout = aiohttp.ClientTimeout(total=10)
+        try:
+            async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:
+                async with session.get(url, headers={"User-Agent": "ComfyUI-AIChat/1.0"}, proxy=proxy_url or None) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        for r in (data or {}).get("items") or []:
+                            full_name = r.get("full_name") or ""
+                            html_url = r.get("html_url") or ""
+                            if html_url:
+                                out.append({
+                                    "source": "GitHub",
+                                    "name": full_name,
+                                    "filename": "",
+                                    "url": html_url,
+                                    "save_path": "",
+                                    "score": 1,
+                                    "note": (r.get("description") or "")[:120],
+                                })
+        except Exception:
+            pass
+        return out
+
+    async def _search_custom_sites():
+        out = []
+        if not custom_mirrors:
+            return out
+        timeout = aiohttp.ClientTimeout(total=12)
+        headers = {"User-Agent": "ComfyUI-AIChat/1.0"}
+        async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:
+            for site in custom_mirrors[:6]:
+                sources_checked.append(f"自定义源 ({site})")
+                if site.lower().endswith(".json"):
+                    try:
+                        async with session.get(site, headers=headers, proxy=proxy_url or None) as resp:
+                            if resp.status == 200:
+                                data = json.loads(await resp.text())
+                                arr = data.get("models") if isinstance(data, dict) else (data if isinstance(data, list) else [])
+                                for m in arr or []:
+                                    if not isinstance(m, dict) or not m.get("url"):
+                                        continue
+                                    sc = _score_query_match(q_low, tokens, m.get("filename"), m.get("name"), m.get("description"))
+                                    if sc > 0:
+                                        out.append({
+                                            "source": f"自定义清单 ({site})",
+                                            "name": m.get("name") or m.get("filename") or "",
+                                            "filename": m.get("filename") or "",
+                                            "url": str(m.get("url")),
+                                            "save_path": m.get("save_path") or "",
+                                            "size": m.get("size") or "",
+                                            "score": sc + 7,
+                                        })
+                    except Exception:
+                        pass
+                elif site.startswith("http://") or site.startswith("https://"):
+                    hf_hits = await _search_hf_endpoint(session, site, query, tokens, proxy_url=proxy_url, headers=headers, source_label=f"自定义站点 ({site})")
+                    if hf_hits:
+                        out.extend(hf_hits)
+                    else:
+                        out.append({
+                            "source": f"自定义站点 ({site})",
+                            "name": f"在 {site} 搜索 {query}",
+                            "filename": "",
+                            "url": site,
+                            "save_path": "",
+                            "score": 1,
+                            "note": "已配置的自定义模型站点（非标准 JSON/HF API，可直接使用该站直链）",
+                        })
+        return out
+
+    batches = await asyncio.gather(
+        _search_comfy_manager(),
+        _search_hf(),
+        _search_modelscope(),
+        _search_civitai(),
+        _search_github_models(),
+        _search_custom_sites(),
+        return_exceptions=True,
+    )
+    seen_urls = set()
+    for batch in batches:
+        if isinstance(batch, list):
+            for item in batch:
+                u = item.get("url") or ""
+                if not u or u in seen_urls:
+                    continue
+                seen_urls.add(u)
+                results.append(item)
+
+    results.sort(key=lambda x: -int(x.get("score") or 0))
+    return {
+        "ok": True,
+        "query": query,
+        "sources_checked": sources_checked,
+        "hf_endpoint": hf_ep,
+        "count": len(results[:limit]),
+        "results": results[:limit],
+    }
+
+
+async def _execute_search_online_nodes(args, cfg):
+    query = str(args.get("query") or "").strip()
+    if not query:
+        return {"ok": False, "error": "请提供缺失的节点类名或插件关键词 query"}
+    limit = max(3, min(20, int(args.get("limit") or 8)))
+    proxy_url = str((cfg or {}).get("proxyUrl") or "").strip()
+    q_low = query.lower()
+    tokens = [t for t in re.split(r"[\s/\\._-]+", q_low) if len(t) >= 2]
+    hits = []
+    seen = set()
+
+    node_map = await _fetch_json_cached(
+        "comfy_manager_node_map",
+        ["custom_nodes/ComfyUI-Manager/extension-node-map.json"],
+        [_https_url("raw.githubusercontent.com", "/ltdrdata/ComfyUI-Manager/main/extension-node-map.json")],
+        proxy_url=proxy_url,
+    )
+    if isinstance(node_map, dict):
+        for repo_url, val in node_map.items():
+            if not isinstance(val, list) or not val:
+                continue
+            node_list = val[0] if isinstance(val[0], list) else []
+            meta = val[1] if len(val) > 1 and isinstance(val[1], dict) else {}
+            exact = any(str(n).lower() == q_low for n in node_list)
+            partial_nodes = [str(n) for n in node_list if q_low in str(n).lower()]
+            sc = 0
+            if exact:
+                sc += 30
+            elif partial_nodes:
+                sc += 12
+            sc += _score_query_match(q_low, tokens, repo_url, meta.get("title_aux"))
+            if sc > 0 and repo_url not in seen:
+                seen.add(repo_url)
+                hits.append({
+                    "source": "ComfyUI-Manager 节点映射表",
+                    "title": meta.get("title_aux") or repo_url.rstrip("/").split("/")[-1],
+                    "repo_url": repo_url,
+                    "matched_nodes": partial_nodes[:6] if partial_nodes else node_list[:4],
+                    "score": sc,
+                })
+
+    if len(hits) < limit:
+        custom_list = await _fetch_json_cached(
+            "comfy_manager_custom_nodes",
+            ["custom_nodes/ComfyUI-Manager/custom-node-list.json"],
+            [_https_url("raw.githubusercontent.com", "/ltdrdata/ComfyUI-Manager/main/custom-node-list.json")],
+            proxy_url=proxy_url,
+        )
+        for item in (custom_list or {}).get("custom_nodes") or []:
+            if not isinstance(item, dict):
+                continue
+            ref = item.get("reference") or ((item.get("files") or [""])[0])
+            if not ref or ref in seen:
+                continue
+            sc = _score_query_match(q_low, tokens, item.get("title"), item.get("description"), ref)
+            if sc > 0:
+                seen.add(ref)
+                hits.append({
+                    "source": "ComfyUI-Manager 插件列表",
+                    "title": item.get("title") or ref.rstrip("/").split("/")[-1],
+                    "repo_url": ref,
+                    "description": (item.get("description") or "")[:160],
+                    "score": sc + 2,
+                })
+
+    if len(hits) < 3:
+        timeout = aiohttp.ClientTimeout(total=10)
+        url = _https_url("api.github.com", f"/search/repositories?q={urllib.parse.quote(query + ' comfyui')}&sort=stars&per_page=5")
+        try:
+            async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:
+                async with session.get(url, headers={"User-Agent": "ComfyUI-AIChat/1.0"}, proxy=proxy_url or None) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        for r in (data or {}).get("items") or []:
+                            repo_url = r.get("html_url") or ""
+                            if repo_url and repo_url not in seen:
+                                seen.add(repo_url)
+                                hits.append({
+                                    "source": "GitHub",
+                                    "title": r.get("full_name") or "",
+                                    "repo_url": repo_url,
+                                    "description": (r.get("description") or "")[:160],
+                                    "stars": r.get("stargazers_count", 0),
+                                    "score": 3,
+                                })
+        except Exception:
+            pass
+
+    hits.sort(key=lambda x: -int(x.get("score") or 0))
+    return {
+        "ok": True,
+        "query": query,
+        "count": len(hits[:limit]),
+        "results": hits[:limit],
     }
 
 
@@ -2546,16 +3049,24 @@ class ComfyAiChatEngine:
                     saved = self.skills_store.save_user_skill(args)
                     result = {"ok": True, "skill": saved, "message": f"已保存技能 {saved['command']}"}
                     await emit({"type": "skill_saved", "skill": saved})
+            elif name == "search_online_models":
+                cfg = self.config_store.get()
+                result = await _execute_search_online_models(args, cfg)
+            elif name == "search_online_nodes":
+                cfg = self.config_store.get()
+                result = await _execute_search_online_nodes(args, cfg)
             elif name in WORKSPACE_CONFIRM_TOOLS:
                 access = self._workspace_access()
                 if access != "readwrite":
                     result = {"ok": False, "error": "当前 ComfyUI 目录写入权限未开启，请在插件设置中切换为「完全读写」后再试"}
                 else:
-                    proxy_url = (self.config_store.get().get("proxyUrl") or "").strip()
+                    cfg = self.config_store.get()
+                    proxy_url = (cfg.get("proxyUrl") or "").strip()
+                    model_sources = cfg.get("modelSources") or {}
                     if name == "manage_comfy_files":
                         preview = _preview_manage_comfy_files(args)
                     elif name == "download_comfy_file":
-                        preview = _preview_download_comfy_file(args, proxy_url)
+                        preview = _preview_download_comfy_file(args, proxy_url, model_sources)
                     elif name == "install_comfy_node":
                         preview = _preview_install_comfy_node(args, proxy_url)
                     elif name == "run_comfy_command":
@@ -2592,7 +3103,7 @@ class ComfyAiChatEngine:
                             if name == "manage_comfy_files":
                                 result = _execute_manage_comfy_files(args)
                             elif name == "download_comfy_file":
-                                result = await _execute_download_comfy_file(args, proxy_url, emit)
+                                result = await _execute_download_comfy_file(args, proxy_url, emit, model_sources)
                             elif name == "install_comfy_node":
                                 result = await _execute_install_comfy_node(args, proxy_url, emit)
                             elif name == "run_comfy_command":
