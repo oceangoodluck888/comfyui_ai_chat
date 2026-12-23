@@ -6,8 +6,10 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
+import urllib.parse
 import uuid
 
 import aiohttp
@@ -308,6 +310,61 @@ COMFY_TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "download_comfy_file",
+            "description": "从 HTTP/HTTPS 链接（HuggingFace、ModelScope、Civitai 等）流式下载模型或大文件到 ComfyUI 指定子目录（支持几十 GB 大文件、断点续传、实时进度显示和代理配置）。每次调用会在对话内弹出确认卡片，等用户点击确认后才开始下载。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "完整的 http:// 或 https:// 文件直链地址"},
+                    "target_path": {"type": "string", "description": "相对于 ComfyUI 根目录的保存路径（如 models/diffusion_models/xxx.safetensors）"},
+                    "overwrite": {"type": "boolean", "description": "目标已存在时是否覆盖，默认 false"},
+                    "summary": {"type": "string", "description": "本次下载的简明中文说明"},
+                    "reason": {"type": "string", "description": "下载该模型/文件的具体用途说明"},
+                },
+                "required": ["url", "target_path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "install_comfy_node",
+            "description": "从 Git 仓库安装或更新 ComfyUI 自定义节点插件到 custom_nodes/，并自动使用 ComfyUI 当前内置 Python 安装 requirements.txt 依赖。每次调用会在对话内弹出确认卡片，等用户点击确认后才执行。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "repo_url": {"type": "string", "description": "插件的 Git 仓库地址（如 GitHub HTTPS URL）"},
+                    "folder_name": {"type": "string", "description": "可选：在 custom_nodes/ 下使用的目录名，留空自动从仓库名推断"},
+                    "branch": {"type": "string", "description": "可选：指定分支名"},
+                    "install_requirements": {"type": "boolean", "description": "是否自动安装 requirements.txt 依赖，默认 true"},
+                    "summary": {"type": "string", "description": "本次安装的简明中文说明"},
+                    "reason": {"type": "string", "description": "安装该插件的原因或对应缺失节点"},
+                },
+                "required": ["repo_url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_comfy_command",
+            "description": "在 ComfyUI 安装目录内执行终端命令（如 pip install 特定包、git pull、模型校验等），自动注入 ComfyUI 内置 Python 与代理环境变量。每次调用都会在对话内展示完整命令并等待用户点击确认后才执行。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "cmd": {"type": "string", "description": "要执行的完整终端命令"},
+                    "cwd": {"type": "string", "description": "相对于 ComfyUI 根目录的工作目录，默认 '.'"},
+                    "timeout_sec": {"type": "integer", "description": "超时秒数（10~1800），默认 300"},
+                    "summary": {"type": "string", "description": "本次命令的简明中文说明"},
+                    "reason": {"type": "string", "description": "执行该命令的具体目的"},
+                },
+                "required": ["cmd"],
+            },
+        },
+    },
 ]
 
 TOOL_LABELS = {
@@ -330,11 +387,21 @@ TOOL_LABELS = {
     "edit_comfy_file": "修改 ComfyUI 插件/配置文件",
     "write_comfy_file": "写入 ComfyUI 文件",
     "manage_comfy_files": "整理/移动 ComfyUI 文件（需确认）",
+    "download_comfy_file": "下载模型/文件到 ComfyUI（需确认）",
+    "install_comfy_node": "安装 ComfyUI 自定义节点插件（需确认）",
+    "run_comfy_command": "在 ComfyUI 目录执行命令（需确认）",
 }
 
 WORKSPACE_READ_TOOLS = {"list_comfy_dir", "search_comfy_files", "read_comfy_file"}
-WORKSPACE_CONFIRM_TOOLS = {"manage_comfy_files"}
-WORKSPACE_WRITE_TOOLS = {"edit_comfy_file", "write_comfy_file", "manage_comfy_files"}
+WORKSPACE_CONFIRM_TOOLS = {"manage_comfy_files", "download_comfy_file", "install_comfy_node", "run_comfy_command"}
+WORKSPACE_WRITE_TOOLS = {
+    "edit_comfy_file",
+    "write_comfy_file",
+    "manage_comfy_files",
+    "download_comfy_file",
+    "install_comfy_node",
+    "run_comfy_command",
+}
 BACKEND_ONLY_TOOLS = {
     "list_comfy_models",
     "search_node_types",
@@ -434,7 +501,14 @@ def build_system_prompt(is_cli_mode=False, graph_snapshot=None, skills_store=Non
 
     if mode == "readwrite":
         lines.append(
-            "7. 【ComfyUI 安装目录读写与文件整理权限已开启】你可以通过 list_comfy_dir / search_comfy_files / read_comfy_file / edit_comfy_file / write_comfy_file 查看和修改插件代码与配置，并可通过 manage_comfy_files 移动、复制、重命名、新建目录或删除任意文件（包括 .safetensors/.ckpt/.pt/.onnx 等模型文件与工作流）。当需要移动/整理错放的模型或文件时，直接调用 manage_comfy_files 并在 summary 和每项 operation 的 reason 中写清楚源路径、目标路径与原因——界面会自动在对话内弹出确认卡片等待用户点击确认后再执行，无需让用户手动敲 PowerShell 命令。修改 .py 后端插件文件或移动模型后，提醒用户按 R 刷新节点定义或重启 ComfyUI。"
+            "7. 【ComfyUI 完整读写、联网下载与插件安装权限已开启（高风险操作自动对话内确认）】你拥有以下工具："
+            "list_comfy_dir / search_comfy_files / read_comfy_file / edit_comfy_file / write_comfy_file（查看与修改代码/配置），"
+            "manage_comfy_files（移动/复制/重命名/新建目录/删除任意文件与模型），"
+            "download_comfy_file（从 HuggingFace/ModelScope/Civitai/直链流式下载任意大小模型文件到 models/，支持断点续传、实时进度与代理），"
+            "install_comfy_node（git clone 插件到 custom_nodes/ 并自动用 ComfyUI 内置 Python 安装 requirements.txt），"
+            "run_comfy_command（在 ComfyUI 目录执行 git/pip/校验等终端命令）。"
+            "凡涉及文件整理、联网下载模型、安装插件或执行命令，直接调用对应工具并在 summary 与 reason 中写清楚细节——界面会自动弹出确认卡片等待用户点击确认后再执行，切勿推脱说没有下载或终端权限。"
+            "安装插件、修改 .py 后端文件或移动/下载模型后，提醒用户按 R 刷新节点定义或重启 ComfyUI。"
         )
     elif mode == "readonly":
         lines.append(
@@ -1199,6 +1273,349 @@ def _execute_manage_comfy_files(args):
         "failed": failed,
         "results": results,
         "message": f"文件操作完成：成功 {succeeded} 项" + (f"，失败 {failed} 项" if failed else ""),
+    }
+
+
+def _build_comfy_subprocess_env(proxy_url=""):
+    env = os.environ.copy()
+    py_dir = os.path.dirname(os.path.abspath(sys.executable))
+    scripts_dir = os.path.join(py_dir, "Scripts")
+    extra_paths = [p for p in (py_dir, scripts_dir) if os.path.isdir(p)]
+    if extra_paths:
+        env["PATH"] = os.pathsep.join(extra_paths) + os.pathsep + env.get("PATH", "")
+    if proxy_url:
+        env["HTTP_PROXY"] = proxy_url
+        env["HTTPS_PROXY"] = proxy_url
+        env["http_proxy"] = proxy_url
+        env["https_proxy"] = proxy_url
+    return env
+
+
+def _preview_download_comfy_file(args, proxy_url=""):
+    url = str(args.get("url") or "").strip()
+    target_raw = str(args.get("target_path") or "").strip()
+    overwrite = bool(args.get("overwrite"))
+    reason = str(args.get("reason") or "").strip()
+    if not url or not (url.startswith("http://") or url.startswith("https://")):
+        return {"ok": False, "error": "请提供有效的 http:// 或 https:// 下载链接"}
+    if not target_raw:
+        return {"ok": False, "error": "请提供相对于 ComfyUI 根目录的目标保存路径 target_path"}
+    try:
+        target_abs, target_rel = _resolve_comfy_path(target_raw)
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+    if not target_rel:
+        return {"ok": False, "error": "target_path 不能为根目录"}
+    if os.path.isdir(target_abs) or target_raw.endswith(("/", "\\")):
+        parsed_name = os.path.basename(urllib.parse.unquote(urllib.parse.urlparse(url).path)) or "downloaded_file.bin"
+        target_abs = os.path.join(target_abs, parsed_name)
+        target_rel = os.path.relpath(target_abs, _get_comfy_root()).replace("\\", "/")
+    warning = ""
+    if os.path.exists(target_abs) and not overwrite:
+        warning = "目标文件已存在（未开启覆盖，确认后将跳过；如需覆盖请传 overwrite=true）"
+    part_path = target_abs + ".part"
+    if os.path.exists(part_path):
+        part_sz = _format_file_size(os.path.getsize(part_path))
+        warning = (warning + "；" if warning else "") + f"检测到未完成缓存 ({part_sz})，将自动断点续传"
+    summary = str(args.get("summary") or f"下载文件到 {target_rel}").strip()
+    return {
+        "ok": True,
+        "summary": summary,
+        "operations": [
+            {
+                "index": 1,
+                "action": "download",
+                "actionLabel": "联网下载",
+                "source": url,
+                "target": target_rel,
+                "size": f"代理: {proxy_url}" if proxy_url else "直连",
+                "overwrite": overwrite,
+                "reason": reason or "流式分块下载（支持断点续传）",
+                "warning": warning,
+            }
+        ],
+    }
+
+
+async def _execute_download_comfy_file(args, proxy_url="", emit=None):
+    url = str(args.get("url") or "").strip()
+    target_raw = str(args.get("target_path") or "").strip()
+    overwrite = bool(args.get("overwrite"))
+    target_abs, target_rel = _resolve_comfy_path(target_raw)
+    if os.path.isdir(target_abs) or target_raw.endswith(("/", "\\")):
+        parsed_name = os.path.basename(urllib.parse.unquote(urllib.parse.urlparse(url).path)) or "downloaded_file.bin"
+        target_abs = os.path.join(target_abs, parsed_name)
+        target_rel = os.path.relpath(target_abs, _get_comfy_root()).replace("\\", "/")
+
+    if os.path.exists(target_abs) and not overwrite:
+        return {
+            "ok": True,
+            "path": target_rel,
+            "skipped": True,
+            "size_text": _format_file_size(os.path.getsize(target_abs)),
+            "message": f"目标文件已存在，已跳过下载: {target_rel}",
+        }
+
+    os.makedirs(os.path.dirname(target_abs), exist_ok=True)
+    part_path = target_abs + ".part"
+    existing = os.path.getsize(part_path) if os.path.isfile(part_path) else 0
+    headers = {"User-Agent": "ComfyUI-AIChat/1.0"}
+    if existing > 0:
+        headers["Range"] = f"bytes={existing}-"
+
+    timeout = aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=120)
+    downloaded = existing
+    started = time.monotonic()
+    last_emit = 0.0
+    file_name = os.path.basename(target_rel)
+
+    async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:
+        async with session.get(url, headers=headers, proxy=proxy_url or None, allow_redirects=True) as resp:
+            if resp.status == 416 and existing > 0:
+                os.replace(part_path, target_abs)
+                sz = _format_file_size(os.path.getsize(target_abs))
+                return {"ok": True, "path": target_rel, "size_text": sz, "message": f"文件已完整下载至 {target_rel} ({sz})"}
+            if resp.status not in (200, 206):
+                return {"ok": False, "error": f"下载失败，HTTP 状态码 {resp.status}"}
+
+            if resp.status == 200 and existing > 0:
+                existing = 0
+                downloaded = 0
+
+            content_len = resp.headers.get("Content-Length")
+            total_bytes = (existing + int(content_len)) if content_len and content_len.isdigit() else 0
+            mode = "ab" if (resp.status == 206 and existing > 0) else "wb"
+
+            with open(part_path, mode) as f:
+                async for chunk in resp.content.iter_chunked(1024 * 1024):
+                    if not chunk:
+                        continue
+                    f.write(chunk)
+                    downloaded += len(chunk)
+                    now = time.monotonic()
+                    if emit is not None and (now - last_emit) >= 0.7:
+                        last_emit = now
+                        elapsed = max(0.05, now - started)
+                        speed = (downloaded - existing) / elapsed
+                        speed_txt = f"{_format_file_size(speed)}/s"
+                        if total_bytes > 0:
+                            pct = min(100, int(downloaded * 100 / total_bytes))
+                            prog = f"下载 {file_name}: {_format_file_size(downloaded)} / {_format_file_size(total_bytes)} ({pct}%) · {speed_txt}"
+                        else:
+                            prog = f"下载 {file_name}: {_format_file_size(downloaded)} · {speed_txt}"
+                        await emit({"type": "ai_step_progress", "tool": "download_comfy_file", "label": prog})
+
+    os.replace(part_path, target_abs)
+    final_size = _format_file_size(os.path.getsize(target_abs))
+    return {
+        "ok": True,
+        "path": target_rel,
+        "bytes": os.path.getsize(target_abs),
+        "size_text": final_size,
+        "message": f"已下载完成：{target_rel}（{final_size}）",
+    }
+
+
+def _preview_install_comfy_node(args, proxy_url=""):
+    repo_url = str(args.get("repo_url") or "").strip()
+    if not repo_url or not (repo_url.startswith("http://") or repo_url.startswith("https://") or repo_url.startswith("git@")):
+        return {"ok": False, "error": "请提供有效的 Git 仓库地址 repo_url"}
+    raw_folder = str(args.get("folder_name") or "").strip()
+    if not raw_folder:
+        slug = repo_url.rstrip("/").split("/")[-1]
+        if slug.endswith(".git"):
+            slug = slug[:-4]
+        raw_folder = re.sub(r"[^A-Za-z0-9._-]", "_", slug) or "custom_node_repo"
+    rel_dir = f"custom_nodes/{raw_folder}"
+    try:
+        abs_dir, rel_dir = _resolve_comfy_path(rel_dir)
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+    install_req = args.get("install_requirements", True)
+    branch = str(args.get("branch") or "").strip()
+    reason = str(args.get("reason") or "").strip()
+    exists = os.path.isdir(abs_dir)
+    ops = [
+        {
+            "index": 1,
+            "action": "install",
+            "actionLabel": "更新插件" if exists else "克隆插件",
+            "source": repo_url + (f" (分支: {branch})" if branch else ""),
+            "target": rel_dir,
+            "size": f"代理: {proxy_url}" if proxy_url else "直连",
+            "overwrite": False,
+            "reason": reason or ("目录已存在，将执行 git pull 更新" if exists else "执行 git clone --depth 1 到 custom_nodes"),
+            "warning": "目录已存在，将尝试 git pull 更新" if exists else "",
+        }
+    ]
+    if install_req:
+        ops.append(
+            {
+                "index": 2,
+                "action": "command",
+                "actionLabel": "安装依赖",
+                "source": f'"{sys.executable}" -m pip install -r {rel_dir}/requirements.txt',
+                "target": "",
+                "size": "ComfyUI 内置 Python",
+                "overwrite": False,
+                "reason": "若仓库包含 requirements.txt，自动使用当前 ComfyUI Python 环境安装依赖",
+                "warning": "",
+            }
+        )
+    summary = str(args.get("summary") or f"安装 ComfyUI 插件 {raw_folder}").strip()
+    return {"ok": True, "summary": summary, "operations": ops}
+
+
+async def _run_subproc_capture(cmd_list_or_str, cwd, env, timeout_sec=600, shell=False):
+    if shell:
+        proc = await asyncio.create_subprocess_shell(
+            cmd_list_or_str,
+            cwd=cwd,
+            env=env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+    else:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd_list_or_str,
+            cwd=cwd,
+            env=env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+    try:
+        out_bytes, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
+        text = (out_bytes or b"").decode("utf-8", errors="replace")
+        return proc.returncode, text
+    except asyncio.TimeoutError:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        return -1, f"命令执行超时（超过 {timeout_sec} 秒）"
+    except asyncio.CancelledError:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        raise
+
+
+async def _execute_install_comfy_node(args, proxy_url="", emit=None):
+    repo_url = str(args.get("repo_url") or "").strip()
+    raw_folder = str(args.get("folder_name") or "").strip()
+    if not raw_folder:
+        slug = repo_url.rstrip("/").split("/")[-1]
+        if slug.endswith(".git"):
+            slug = slug[:-4]
+        raw_folder = re.sub(r"[^A-Za-z0-9._-]", "_", slug) or "custom_node_repo"
+    branch = str(args.get("branch") or "").strip()
+    install_req = bool(args.get("install_requirements", True))
+    abs_dir, rel_dir = _resolve_comfy_path(f"custom_nodes/{raw_folder}")
+    custom_nodes_dir = os.path.dirname(abs_dir)
+    os.makedirs(custom_nodes_dir, exist_ok=True)
+    env = _build_comfy_subprocess_env(proxy_url)
+
+    logs = []
+    if os.path.isdir(abs_dir):
+        if emit:
+            await emit({"type": "ai_step_progress", "tool": "install_comfy_node", "label": f"正在更新插件 {raw_folder} (git pull)..."})
+        rc, out = await _run_subproc_capture(["git", "pull"], cwd=abs_dir, env=env, timeout_sec=300, shell=False)
+        logs.append(f"[git pull] rc={rc}\n{out[-3000:]}")
+        if rc != 0:
+            return {"ok": False, "folder": rel_dir, "error": f"git pull 失败 (退出码 {rc})", "log": "\n".join(logs)}
+    else:
+        if emit:
+            await emit({"type": "ai_step_progress", "tool": "install_comfy_node", "label": f"正在克隆插件 {raw_folder} (git clone)..."})
+        cmd = ["git", "clone", "--depth", "1"]
+        if branch:
+            cmd.extend(["-b", branch])
+        cmd.extend([repo_url, abs_dir])
+        rc, out = await _run_subproc_capture(cmd, cwd=custom_nodes_dir, env=env, timeout_sec=600, shell=False)
+        logs.append(f"[git clone] rc={rc}\n{out[-3000:]}")
+        if rc != 0:
+            return {"ok": False, "folder": rel_dir, "error": f"git clone 失败 (退出码 {rc})", "log": "\n".join(logs)}
+
+    req_file = os.path.join(abs_dir, "requirements.txt")
+    pip_installed = False
+    if install_req and os.path.isfile(req_file):
+        if emit:
+            await emit({"type": "ai_step_progress", "tool": "install_comfy_node", "label": f"正在安装 {raw_folder} 的 Python 依赖..."})
+        rc_pip, out_pip = await _run_subproc_capture(
+            [sys.executable, "-m", "pip", "install", "-r", req_file],
+            cwd=abs_dir,
+            env=env,
+            timeout_sec=900,
+            shell=False,
+        )
+        logs.append(f"[pip install] rc={rc_pip}\n{out_pip[-4000:]}")
+        if rc_pip != 0:
+            return {
+                "ok": False,
+                "folder": rel_dir,
+                "error": f"插件已克隆到 {rel_dir}，但 pip 安装依赖失败 (退出码 {rc_pip})",
+                "log": "\n".join(logs),
+            }
+        pip_installed = True
+
+    return {
+        "ok": True,
+        "folder": rel_dir,
+        "pip_installed": pip_installed,
+        "log": "\n".join(logs)[-6000:],
+        "message": f"插件 {raw_folder} 已就绪（{rel_dir}）" + ("，已完成 requirements.txt 安装" if pip_installed else "") + "。请重启 ComfyUI 使新节点生效。",
+    }
+
+
+def _preview_run_comfy_command(args, proxy_url=""):
+    cmd = str(args.get("cmd") or "").strip()
+    if not cmd:
+        return {"ok": False, "error": "cmd 不能为空"}
+    cwd_raw = str(args.get("cwd") or ".").strip()
+    try:
+        cwd_abs, cwd_rel = _resolve_comfy_path(cwd_raw)
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+    timeout_sec = max(10, min(1800, int(args.get("timeout_sec") or 300)))
+    reason = str(args.get("reason") or "").strip()
+    summary = str(args.get("summary") or "在 ComfyUI 目录执行终端命令").strip()
+    return {
+        "ok": True,
+        "summary": summary,
+        "operations": [
+            {
+                "index": 1,
+                "action": "command",
+                "actionLabel": "终端命令",
+                "source": cmd,
+                "target": cwd_rel or ".",
+                "size": f"目录: {cwd_rel or '.'} · 超时 {timeout_sec}s",
+                "overwrite": False,
+                "reason": reason or "在 ComfyUI 安装目录内执行，已自动注入 ComfyUI Python 与代理环境变量",
+                "warning": "" if os.path.isdir(cwd_abs) else "指定工作目录尚不存在",
+            }
+        ],
+    }
+
+
+async def _execute_run_comfy_command(args, proxy_url="", emit=None):
+    cmd = str(args.get("cmd") or "").strip()
+    cwd_raw = str(args.get("cwd") or ".").strip()
+    cwd_abs, cwd_rel = _resolve_comfy_path(cwd_raw)
+    if not os.path.isdir(cwd_abs):
+        return {"ok": False, "error": f"工作目录不存在: {cwd_rel}"}
+    timeout_sec = max(10, min(1800, int(args.get("timeout_sec") or 300)))
+    env = _build_comfy_subprocess_env(proxy_url)
+    if emit:
+        await emit({"type": "ai_step_progress", "tool": "run_comfy_command", "label": f"正在执行命令: {cmd[:48]}..."})
+    rc, out = await _run_subproc_capture(cmd, cwd=cwd_abs, env=env, timeout_sec=timeout_sec, shell=True)
+    return {
+        "ok": rc == 0,
+        "returncode": rc,
+        "cwd": cwd_rel or ".",
+        "output": out[-8000:],
+        "error": None if rc == 0 else f"命令退出码 {rc}",
+        "message": f"命令执行完成（退出码 {rc}）",
     }
 
 
@@ -2082,6 +2499,30 @@ class ComfyAiChatEngine:
                 "nodeId": None,
                 "payload": result,
             })
+        elif name == "download_comfy_file":
+            turn_outputs.append({
+                "kind": "workflow",
+                "title": f"已下载: {result.get('path') or args.get('target_path') or ''}",
+                "subtitle": result.get("size_text") or "ComfyUI 模型/文件下载完成",
+                "nodeId": None,
+                "payload": result,
+            })
+        elif name == "install_comfy_node":
+            turn_outputs.append({
+                "kind": "workflow",
+                "title": f"已安装插件: {result.get('folder') or args.get('repo_url') or ''}",
+                "subtitle": result.get("message") or "请重启 ComfyUI 加载新节点",
+                "nodeId": None,
+                "payload": result,
+            })
+        elif name == "run_comfy_command":
+            turn_outputs.append({
+                "kind": "workflow",
+                "title": f"命令执行完成 (退出码 {result.get('returncode', 0)})",
+                "subtitle": (args.get("cmd") or "")[:64],
+                "nodeId": None,
+                "payload": result,
+            })
 
     def _workspace_access(self):
         try:
@@ -2110,7 +2551,18 @@ class ComfyAiChatEngine:
                 if access != "readwrite":
                     result = {"ok": False, "error": "当前 ComfyUI 目录写入权限未开启，请在插件设置中切换为「完全读写」后再试"}
                 else:
-                    preview = _preview_manage_comfy_files(args)
+                    proxy_url = (self.config_store.get().get("proxyUrl") or "").strip()
+                    if name == "manage_comfy_files":
+                        preview = _preview_manage_comfy_files(args)
+                    elif name == "download_comfy_file":
+                        preview = _preview_download_comfy_file(args, proxy_url)
+                    elif name == "install_comfy_node":
+                        preview = _preview_install_comfy_node(args, proxy_url)
+                    elif name == "run_comfy_command":
+                        preview = _preview_run_comfy_command(args, proxy_url)
+                    else:
+                        preview = {"ok": False, "error": f"不支持的确认工具: {name}"}
+
                     if not preview.get("ok"):
                         result = preview
                     else:
@@ -2134,10 +2586,19 @@ class ComfyAiChatEngine:
                             decision = {"approved": False, "reason": "等待确认超时（5 分钟）"}
                         approved = bool(isinstance(decision, dict) and decision.get("approved"))
                         if not approved:
-                            reason = (decision.get("reason") if isinstance(decision, dict) else None) or "用户取消了本次文件操作"
+                            reason = (decision.get("reason") if isinstance(decision, dict) else None) or "用户取消了本次操作"
                             result = {"ok": False, "cancelled": True, "error": reason}
                         else:
-                            result = _execute_manage_comfy_files(args)
+                            if name == "manage_comfy_files":
+                                result = _execute_manage_comfy_files(args)
+                            elif name == "download_comfy_file":
+                                result = await _execute_download_comfy_file(args, proxy_url, emit)
+                            elif name == "install_comfy_node":
+                                result = await _execute_install_comfy_node(args, proxy_url, emit)
+                            elif name == "run_comfy_command":
+                                result = await _execute_run_comfy_command(args, proxy_url, emit)
+                            else:
+                                result = {"ok": False, "error": f"未知确认工具: {name}"}
             elif name in BACKEND_ONLY_TOOLS:
                 result = execute_backend_comfy_tool(name, args, workspace_access=self._workspace_access())
             else:

@@ -1086,7 +1086,7 @@ function renderMessages() {
               const pathHtml =
                 op.action === "mkdir"
                   ? `<span class="af-op-path">${escapeHtml(op.target || op.source)}</span>`
-                  : op.action === "delete"
+                  : op.action === "delete" || op.action === "command"
                   ? `<span class="af-op-path">${escapeHtml(op.source)}</span>`
                   : `<span class="af-op-path">${escapeHtml(op.source)}</span><span class="af-op-arrow">→</span><span class="af-op-path">${escapeHtml(op.target)}</span>`;
               return `
@@ -2324,6 +2324,12 @@ async function sendPrompt(overrideText = null, extraOpts = {}) {
         } else if (ev.type === "ai_step_start") {
           asstMsg.steps.push({ tool: ev.tool, label: ev.label, running: true, ok: true, targetNodeId: ev.targetNodeId });
           renderMessages();
+        } else if (ev.type === "ai_step_progress" && ev.label) {
+          const st = [...asstMsg.steps].reverse().find((x) => x.tool === ev.tool && x.running);
+          if (st) {
+            st.label = ev.label;
+            renderMessages();
+          }
         } else if (ev.type === "ai_step_end") {
           const st = [...asstMsg.steps].reverse().find((x) => x.tool === ev.tool && x.running);
           if (st) {
