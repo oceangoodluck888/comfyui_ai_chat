@@ -19,7 +19,14 @@ const ICONS = {
   close: '<svg viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>',
   trash: '<svg viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>',
   send: '<svg viewBox="0 0 24 24"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>',
-  stop: '<svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" stroke="none"/></svg>'
+  stop: '<svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" stroke="none"/></svg>',
+  book: '<svg viewBox="0 0 24 24"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>',
+  imageAsset: '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="M21 15l-5-5L5 20"/></svg>',
+  nodeHub: '<svg viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2"/><line x1="2" y1="12" x2="7" y2="12"/><line x1="17" y1="12" x2="22" y2="12"/></svg>',
+  workflow: '<svg viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M8.5 6h7M7.5 8l3.5 7.5M16.5 8L13 15.5"/></svg>',
+  paperclip: '<svg viewBox="0 0 24 24"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>',
+  sliders: '<svg viewBox="0 0 24 24"><line x1="4" y1="7" x2="20" y2="7"/><circle cx="9" cy="7" r="2"/><line x1="4" y1="17" x2="20" y2="17"/><circle cx="15" cy="17" r="2"/></svg>',
+  sparkle: '<svg viewBox="0 0 24 24"><path d="M12 3l2.2 6.2L20 12l-5.8 2.8L12 21l-2.2-6.2L4 12l5.8-2.8L12 3z"/></svg>'
 };
 
 const SLASH_COMMANDS = [
@@ -47,7 +54,14 @@ const state = {
   suggestIndex: 0,
   modelsByKey: {},
   modelsLoading: false,
-  modelsNote: ""
+  modelsNote: "",
+  pendingAttachments: [],
+  uploadingCount: 0,
+  userSkills: [],
+  builtinSkills: [],
+  skillsViewOpen: false,
+  selectedSkillId: "builtin_comfy_director",
+  skillCreatorOpen: false
 };
 
 function escapeHtml(str) {
@@ -431,34 +445,142 @@ function createSession(title = "新对话", seedMessages = []) {
   };
 }
 
-function loadSessions() {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed.sessions) && parsed.sessions.length) {
-        state.sessions = parsed.sessions;
-        state.activeSessionId = parsed.activeSessionId || parsed.sessions[0].id;
-        return;
+const LEGACY_STORAGE_KEYS = ["artfactory_ai_sessions_v1"];
+const DRAWER_WIDTH_KEY = "comfyui_ai_chat_drawer_width_v1";
+let _saveServerTimer = null;
+
+function sanitizeSessionsForStorage(list) {
+  return (Array.isArray(list) ? list : []).slice(0, 60).map((s) => ({
+    ...s,
+    messages: (Array.isArray(s.messages) ? s.messages : []).map((m) => ({
+      ...m,
+      streaming: false
+    }))
+  }));
+}
+
+function mergeSessionLists(primary, secondary) {
+  const byId = new Map();
+  const ingest = (arr) => {
+    for (const s of Array.isArray(arr) ? arr : []) {
+      if (!s || !s.id) continue;
+      const prev = byId.get(s.id);
+      if (!prev) {
+        byId.set(s.id, s);
+      } else {
+        const prevMsgs = Array.isArray(prev.messages) ? prev.messages.length : 0;
+        const curMsgs = Array.isArray(s.messages) ? s.messages.length : 0;
+        const prevTs = Date.parse(prev.updatedAt || 0) || 0;
+        const curTs = Date.parse(s.updatedAt || 0) || 0;
+        if (curMsgs > prevMsgs || (curMsgs === prevMsgs && curTs > prevTs)) {
+          byId.set(s.id, s);
+        }
       }
     }
-  } catch {
-    // ignore
+  };
+  ingest(primary);
+  ingest(secondary);
+  const merged = Array.from(byId.values());
+  const nonEmpty = merged.filter((s) => Array.isArray(s.messages) && s.messages.length > 0);
+  const list = nonEmpty.length ? merged.filter((s) => (s.messages?.length || 0) > 0 || s.id === state.activeSessionId) : merged;
+  list.sort((a, b) => (Date.parse(b.updatedAt || 0) || 0) - (Date.parse(a.updatedAt || 0) || 0));
+  return list.slice(0, 60);
+}
+
+function loadSessions() {
+  const keysToTry = [STORAGE_KEY, ...LEGACY_STORAGE_KEYS];
+  for (const key of keysToTry) {
+    try {
+      const raw = localStorage.getItem(key);
+      if (!raw) continue;
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed.sessions) && parsed.sessions.length) {
+        state.sessions = sanitizeSessionsForStorage(parsed.sessions);
+        state.activeSessionId = parsed.activeSessionId || state.sessions[0].id;
+        return;
+      }
+    } catch {
+      // ignore
+    }
   }
   const first = createSession("新对话");
   state.sessions = [first];
   state.activeSessionId = first.id;
 }
 
-function saveSessions() {
+function flushSessionsToServer(keepalive = false) {
+  if (_saveServerTimer) {
+    clearTimeout(_saveServerTimer);
+    _saveServerTimer = null;
+  }
+  const payload = {
+    sessions: sanitizeSessionsForStorage(state.sessions),
+    activeSessionId: state.activeSessionId
+  };
   try {
-    localStorage.setItem(
-      STORAGE_KEY,
-      JSON.stringify({ sessions: state.sessions.slice(0, 40), activeSessionId: state.activeSessionId })
-    );
+    fetch(`${API_PREFIX}/sessions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      keepalive: Boolean(keepalive)
+    }).catch(() => {});
   } catch {
     // ignore
   }
+}
+
+async function syncSessionsFromServer() {
+  try {
+    const r = await api.fetchApi(`${API_PREFIX}/sessions`);
+    if (!r.ok) return;
+    const data = await r.json();
+    const serverSessions = Array.isArray(data?.sessions) ? sanitizeSessionsForStorage(data.sessions) : [];
+    const localHasHistory = state.sessions.some((s) => Array.isArray(s.messages) && s.messages.length > 0);
+    if (serverSessions.length) {
+      const merged = mergeSessionLists(serverSessions, state.sessions);
+      if (merged.length) {
+        state.sessions = merged;
+        const preferredId = data.activeSessionId || state.activeSessionId;
+        state.activeSessionId = merged.some((s) => s.id === preferredId) ? preferredId : merged[0].id;
+        try {
+          localStorage.setItem(
+            STORAGE_KEY,
+            JSON.stringify({ sessions: state.sessions, activeSessionId: state.activeSessionId })
+          );
+        } catch {
+          // ignore
+        }
+        if (localHasHistory && merged.length !== serverSessions.length) {
+          flushSessionsToServer(false);
+        }
+      }
+    } else if (localHasHistory) {
+      flushSessionsToServer(false);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function saveSessions(immediate = false) {
+  const payload = {
+    sessions: sanitizeSessionsForStorage(state.sessions),
+    activeSessionId: state.activeSessionId
+  };
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+  } catch {
+    // ignore
+  }
+  if (immediate) {
+    flushSessionsToServer(false);
+    return;
+  }
+  if (_saveServerTimer) clearTimeout(_saveServerTimer);
+  _saveServerTimer = setTimeout(() => {
+    _saveServerTimer = null;
+    flushSessionsToServer(false);
+  }, 350);
 }
 
 function getActiveSession() {
@@ -529,15 +651,25 @@ function buildUI() {
       <button id="af-find-close" class="af-icon-btn">${ICONS.close}</button>
     </div>
     <div id="af-messages" class="af-messages"></div>
+    <div id="af-skills-view"></div>
+    <div id="af-toast" class="af-toast"></div>
     <div class="af-composer-wrap">
       <div id="af-suggest-menu" class="af-suggest-menu"></div>
       <div class="af-composer-box">
-        <textarea id="af-input" rows="2" placeholder="想问什么都可以。@ 引用画布节点，/ 输入命令，; 快捷提示词"></textarea>
+        <div id="af-attach-bar" class="af-attach-bar"></div>
+        <div class="af-input-stage">
+          <div id="af-input-backdrop" class="af-input-backdrop" aria-hidden="true"></div>
+          <textarea id="af-input" class="af-mirror-active" rows="2" placeholder="想问什么都可以。支持拖入图片/文件，@ 引用节点，/ 技能命令，; 快捷提示词"></textarea>
+        </div>
+        <input id="af-file-input" type="file" multiple style="display:none;" />
+        <input id="af-wf-file-input" type="file" accept=".json" style="display:none;" />
         <div class="af-composer-footer">
           <div class="af-composer-left">
+            <button class="af-tool-btn primary-plus" id="af-add-btn" title="添加资源、工作流、技能或上传文件">${ICONS.plus}</button>
+            <button class="af-tool-btn" id="af-skills-btn" title="技能列表与管理">${ICONS.book}</button>
             <button class="af-act-btn" id="af-trigger-at" title="引用画布节点 (@)">@</button>
             <button class="af-act-btn" id="af-trigger-macro" title="快捷提示词 (;)">;</button>
-            <button class="af-act-btn" id="af-trigger-slash" title="内置命令 (/)">/</button>
+            <button class="af-act-btn" id="af-trigger-slash" title="命令与技能 (/)">/</button>
           </div>
           <div class="af-composer-right">
             <button id="af-model-pill" class="af-model-pill" title="切换引擎、模型与推理强度">
@@ -648,6 +780,14 @@ function buildUI() {
         <label>上下文窗口上限（用于计算圆环百分比）</label>
         <input id="af-set-ctx-limit" type="number" value="200000" />
       </div>
+      <div class="af-field">
+        <label>ComfyUI 安装目录访问权限（修改前自动生成 .bak 备份）</label>
+        <select id="af-set-workspace-access">
+          <option value="readwrite">读写模式（允许查看并修改插件文件与配置）</option>
+          <option value="readonly">只读模式（仅允许浏览目录、读源码与查日志）</option>
+          <option value="disabled">关闭（仅操作画布与模型，不访问目录文件）</option>
+        </select>
+      </div>
       <div class="af-settings-footer">
         <button id="af-set-cancel" class="af-btn-secondary">取消</button>
         <button id="af-set-save" class="af-btn-primary">保存配置</button>
@@ -655,6 +795,10 @@ function buildUI() {
     </div>
   `;
   document.body.appendChild(backdrop);
+
+  const skillTooltip = document.createElement("div");
+  skillTooltip.id = "af-skill-tooltip";
+  document.body.appendChild(skillTooltip);
 
   dom = {
     fab,
@@ -673,8 +817,18 @@ function buildUI() {
     findCount: drawer.querySelector("#af-find-count"),
     findClose: drawer.querySelector("#af-find-close"),
     messages: drawer.querySelector("#af-messages"),
+    skillsView: drawer.querySelector("#af-skills-view"),
+    toast: drawer.querySelector("#af-toast"),
+    composerWrap: drawer.querySelector(".af-composer-wrap"),
+    composerBox: drawer.querySelector(".af-composer-box"),
+    attachBar: drawer.querySelector("#af-attach-bar"),
+    fileInput: drawer.querySelector("#af-file-input"),
+    wfFileInput: drawer.querySelector("#af-wf-file-input"),
     suggestMenu: drawer.querySelector("#af-suggest-menu"),
+    inputBackdrop: drawer.querySelector("#af-input-backdrop"),
     input: drawer.querySelector("#af-input"),
+    addBtn: drawer.querySelector("#af-add-btn"),
+    skillsBtn: drawer.querySelector("#af-skills-btn"),
     triggerAt: drawer.querySelector("#af-trigger-at"),
     triggerMacro: drawer.querySelector("#af-trigger-macro"),
     triggerSlash: drawer.querySelector("#af-trigger-slash"),
@@ -686,19 +840,63 @@ function buildUI() {
     speedPill: drawer.querySelector("#af-speed-pill"),
     sendBtn: drawer.querySelector("#af-send-btn"),
     popoverSlot: drawer.querySelector("#af-composer-popover-slot"),
-    backdrop
+    backdrop,
+    skillTooltip
   };
 
   bindEvents();
+}
+
+let _workspaceAnimTimer = null;
+let _workspaceResizeTimer = null;
+
+function triggerComfyCanvasResize() {
+  try {
+    if (typeof app?.resizeCanvas === "function") {
+      app.resizeCanvas();
+    } else if (typeof app?.canvas?.resize === "function") {
+      app.canvas.resize();
+    }
+    app?.graph?.setDirtyCanvas?.(true, true);
+  } catch {
+    // ignore
+  }
+  try {
+    window.dispatchEvent(new Event("resize"));
+  } catch {
+    // ignore
+  }
+}
+
+function syncWorkspaceLayout(animate = true) {
+  const root = document.documentElement;
+  const drawerWidth = state.open
+    ? Math.round(dom.drawer.getBoundingClientRect().width || parseFloat(dom.drawer.style.width) || 490)
+    : 0;
+  if (animate) {
+    root.classList.add("af-workspace-animating");
+    if (_workspaceAnimTimer) clearTimeout(_workspaceAnimTimer);
+    _workspaceAnimTimer = setTimeout(() => {
+      root.classList.remove("af-workspace-animating");
+    }, 260);
+  }
+  root.style.setProperty("--af-drawer-offset", `${drawerWidth}px`);
+  root.classList.toggle("af-workspace-pushed", state.open);
+  requestAnimationFrame(() => triggerComfyCanvasResize());
+  if (_workspaceResizeTimer) clearTimeout(_workspaceResizeTimer);
+  _workspaceResizeTimer = setTimeout(() => triggerComfyCanvasResize(), animate ? 240 : 30);
 }
 
 function toggleDrawer(force) {
   state.open = typeof force === "boolean" ? force : !state.open;
   dom.drawer.classList.toggle("open", state.open);
   dom.fab.style.display = state.open ? "none" : "inline-flex";
+  syncWorkspaceLayout(true);
   if (state.open) {
     renderAll();
-    setTimeout(() => dom.input.focus(), 50);
+    setTimeout(() => dom.input.focus(), 60);
+  } else {
+    hideSkillTooltip();
   }
 }
 
@@ -798,9 +996,24 @@ function renderMessages() {
   dom.messages.innerHTML = msgs
     .map((m) => {
       if (m.role === "user") {
+        const atts = Array.isArray(m.attachments) ? m.attachments : [];
+        const attsHtml = atts.length
+          ? `<div class="af-msg-attachments">${atts
+              .map((a) => {
+                if (a.kind === "workflow-tab" || a.tabName) {
+                  const label = a.tabName || a.name;
+                  return `<button type="button" class="af-msg-att-wf" data-focus-wf-key="${escapeHtml(a.tabKey || "")}" data-focus-wf-path="${escapeHtml(a.tabPath || "")}" data-focus-wf-name="${escapeHtml(label)}" title="点击切换到该工作流页签">${ICONS.workflow}<span>${escapeHtml(label)}</span></button>`;
+                }
+                return a.kind === "image" && a.previewUrl
+                  ? `<img class="af-msg-att-img" src="${escapeHtml(a.previewUrl)}" title="${escapeHtml(a.comfyFilename || a.name)}" alt="" />`
+                  : `<span class="af-msg-att-file">📎 ${escapeHtml(a.name)}</span>`;
+              })
+              .join("")}</div>`
+          : "";
         return `
           <div class="af-turn-user ${m.bookmarked ? "bookmarked" : ""}" data-msg-id="${escapeHtml(m.id)}">
-            <div class="af-user-bubble">${escapeHtml(m.content || "")}</div>
+            ${attsHtml}
+            <div class="af-user-bubble">${highlightSkillsInText(m.content || "")}</div>
             <div class="af-msg-actions right">
               <span class="af-msg-time">${formatTime(m.createdAt)}</span>
               <button class="af-act-btn" data-act="copy" data-id="${m.id}" title="复制">${ICONS.copy}</button>
@@ -953,7 +1166,666 @@ function loadQuickModels(forceRefresh = false) {
   return fetchModelsFor({ mode, engine }, forceRefresh);
 }
 
+let _toastTimer = null;
+function showToast(msg) {
+  if (!dom.toast) return;
+  dom.toast.textContent = msg;
+  dom.toast.classList.add("show");
+  clearTimeout(_toastTimer);
+  _toastTimer = setTimeout(() => dom.toast?.classList.remove("show"), 3200);
+}
+
+async function fetchSkills() {
+  try {
+    const r = await api.fetchApi(`${API_PREFIX}/skills`);
+    const data = await r.json();
+    state.userSkills = Array.isArray(data.userSkills) ? data.userSkills : [];
+    state.builtinSkills = Array.isArray(data.builtinSkills) ? data.builtinSkills : [];
+    const all = [...state.userSkills, ...state.builtinSkills];
+    if (all.length && !all.some((s) => s.id === state.selectedSkillId)) {
+      state.selectedSkillId = all[0].id;
+    }
+    if (state.skillsViewOpen) renderSkillsView();
+    if (state.activePopover === "skills") renderComposerPopover();
+  } catch {
+    // ignore
+  }
+}
+
+async function deleteUserSkill(skillId) {
+  try {
+    const r = await api.fetchApi(`${API_PREFIX}/skills/${encodeURIComponent(skillId)}`, { method: "DELETE" });
+    const data = await r.json();
+    if (Array.isArray(data.userSkills)) state.userSkills = data.userSkills;
+    if (Array.isArray(data.builtinSkills)) state.builtinSkills = data.builtinSkills;
+    showToast("已删除自定义技能");
+    renderSkillsView();
+  } catch (err) {
+    showToast(`删除失败: ${err?.message || err}`);
+  }
+}
+
+function matchSkillsInText(text) {
+  const raw = String(text || "");
+  const tokens = (raw.match(/(?:^|\s)(\/[^\s,，。；;]+)/g) || []).map((t) => t.trim().toLowerCase());
+  if (!tokens.length) return [];
+  const all = [...(state.userSkills || []), ...(state.builtinSkills || [])];
+  return all.filter((s) => {
+    const keys = [s.command, `/${s.name}`, ...(s.aliases || [])].filter(Boolean).map((x) => x.toLowerCase());
+    return keys.some((k) => tokens.includes(k));
+  });
+}
+
+async function startAgentCreateSkill(requirement) {
+  state.skillsViewOpen = false;
+  state.skillCreatorOpen = false;
+  renderSkillsView();
+  const prompt =
+    `请根据我的以下工作方式和需求，帮我设计一条可复用的 ComfyUI 自定义技能，并直接调用 save_user_skill 工具保存下来：\n` +
+    `需求描述：${requirement}\n` +
+    `要求：给出简洁清晰的中文或英文技能名（如 /名称）、适用触发条件（summary）和完整可执行的步骤指令（instructions），保存后告诉我怎么用 /命令 调用。`;
+  await sendPrompt(prompt);
+}
+
+function openComfyAssetsPanel() {
+  let opened = false;
+  try {
+    const mgr = app?.extensionManager?.sidebarTab;
+    if (mgr && typeof mgr.toggleSidebarTab === "function") {
+      const tabs = mgr.sidebarTabs || [];
+      const target =
+        tabs.find((t) => /asset|media|library|resource|queue/i.test(String(t.id || ""))) ||
+        tabs.find((t) => /资源|资产|队列|素材/.test(String(t.title || t.tooltip || "")));
+      if (target?.id) {
+        mgr.toggleSidebarTab(target.id);
+        opened = true;
+      } else {
+        try {
+          mgr.toggleSidebarTab("assets");
+          opened = true;
+        } catch {
+          // ignore
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+  if (!opened) {
+    const candidates = Array.from(document.querySelectorAll("button, [role='tab'], .side-bar-button"));
+    const btn = candidates.find((el) => {
+      if (dom.drawer.contains(el)) return false;
+      const label = `${el.getAttribute("aria-label") || ""} ${el.getAttribute("title") || ""} ${el.textContent || ""}`;
+      return /assets|资源|资产|媒体|queue|队列/i.test(label);
+    });
+    if (btn) {
+      btn.click();
+      opened = true;
+    }
+  }
+  dom.composerBox.classList.add("drag-over");
+  setTimeout(() => dom.composerBox.classList.remove("drag-over"), 1800);
+  showToast(
+    opened
+      ? "已打开 ComfyUI 资源面板，直接将图片或文件拖入下方输入框即可"
+      : "可直接从 ComfyUI 左侧资源/队列面板或电脑文件夹拖拽图片、JSON 到输入框"
+  );
+}
+
+function insertSelectedNodesOrTriggerAt() {
+  const selected = Object.values(app?.canvas?.selected_nodes || {});
+  if (selected.length) {
+    const refs = selected.map((n) => `#${n.id}(${n.type || n.title || "Node"})`).join(" ");
+    const v = dom.input.value;
+    dom.input.value = v && !v.endsWith(" ") ? `${v} ${refs} ` : `${v}${refs} `;
+    dom.input.focus();
+    showToast(`已引用选中的 ${selected.length} 个画布节点`);
+  } else {
+    const v = dom.input.value;
+    dom.input.value = v && !v.endsWith(" ") ? `${v} @` : `${v}@`;
+    dom.input.focus();
+    updateSuggestMenu();
+  }
+}
+
+let cachedOpenWorkflowTabs = [];
+
+function findSkillByCommand(cmd) {
+  const target = String(cmd || "").trim().toLowerCase();
+  if (!target) return null;
+  const all = [...(state.userSkills || []), ...(state.builtinSkills || [])];
+  return (
+    all.find((s) => {
+      const keys = [s.command, `/${s.name}`, ...(s.aliases || [])]
+        .filter(Boolean)
+        .map((x) => String(x).trim().toLowerCase());
+      return keys.includes(target);
+    }) || null
+  );
+}
+
+function highlightSkillsInText(raw) {
+  const text = String(raw || "");
+  const rx = /(^|[\s(（\[【])(\/[^\s,;，；。!?！？)\]】]+)/g;
+  let out = "";
+  let last = 0;
+  let m;
+  while ((m = rx.exec(text)) !== null) {
+    const fullIdx = m.index;
+    const lead = m[1];
+    const tok = m[2];
+    out += escapeHtml(text.slice(last, fullIdx)) + escapeHtml(lead);
+    const skill = findSkillByCommand(tok);
+    if (skill) {
+      out += `<span class="af-skill-token" data-skill-cmd="${escapeHtml(skill.command || tok)}">${escapeHtml(tok)}</span>`;
+    } else {
+      out += escapeHtml(tok);
+    }
+    last = fullIdx + m[0].length;
+  }
+  out += escapeHtml(text.slice(last));
+  return out;
+}
+
+function syncInputBackdrop() {
+  if (!dom.inputBackdrop || !dom.input) return;
+  const val = dom.input.value || "";
+  dom.inputBackdrop.innerHTML = highlightSkillsInText(val) + (val.endsWith("\n") ? " " : "");
+  dom.inputBackdrop.scrollTop = dom.input.scrollTop;
+}
+
+function showSkillTooltip(skill, rect) {
+  if (!dom.skillTooltip || !skill || !rect) return;
+  const cmd = skill.command || `/${skill.name}`;
+  const summary = skill.summary || skill.instructions || "暂无详情";
+  dom.skillTooltip.innerHTML = `<div class="af-skill-tip-cmd">${escapeHtml(cmd)}</div><div>${escapeHtml(summary)}</div>`;
+  dom.skillTooltip.classList.add("open");
+  const tipW = dom.skillTooltip.offsetWidth || 280;
+  const tipH = dom.skillTooltip.offsetHeight || 90;
+  let left = rect.left;
+  if (left + tipW > window.innerWidth - 12) left = window.innerWidth - tipW - 12;
+  if (left < 12) left = 12;
+  let top = rect.top - tipH - 10;
+  if (top < 12) top = rect.bottom + 10;
+  dom.skillTooltip.style.left = `${Math.round(left)}px`;
+  dom.skillTooltip.style.top = `${Math.round(top)}px`;
+}
+
+function hideSkillTooltip() {
+  if (dom.skillTooltip) dom.skillTooltip.classList.remove("open");
+}
+
+function getOpenWorkflowTabs() {
+  const tabs = [];
+  const seen = new Set();
+  try {
+    const mgr = app?.extensionManager?.workflow || app?.workflowManager || null;
+    const rawList = mgr?.openWorkflows || mgr?.workflows || [];
+    const activeWf = mgr?.activeWorkflow || null;
+    if (Array.isArray(rawList) && rawList.length) {
+      for (const wf of rawList) {
+        const key = String(wf?.key || wf?.path || wf?.fullFilename || wf?.filename || "");
+        const path = String(wf?.path || wf?.fullFilename || "");
+        const name = String(wf?.filename || wf?.name || wf?.key || "Unsaved Workflow").replace(/\.json$/i, "");
+        const dedup = key || name;
+        if (seen.has(dedup)) continue;
+        seen.add(dedup);
+        const isActive = Boolean(
+          activeWf &&
+            (activeWf === wf ||
+              (activeWf.key && activeWf.key === wf?.key) ||
+              (activeWf.path && activeWf.path === wf?.path))
+        );
+        tabs.push({ key, path, name, isActive, wfObj: wf, domEl: null });
+      }
+    }
+  } catch {
+    // fallback to DOM scan
+  }
+
+  if (!tabs.length) {
+    const selectors = [
+      ".workflow-tabs-container .p-togglebutton",
+      ".comfyui-workflows-tabs .p-togglebutton",
+      ".workflow-tab",
+      "[data-workflow-path]"
+    ];
+    const els = Array.from(document.querySelectorAll(selectors.join(", ")));
+    for (const el of els) {
+      if (dom.drawer && dom.drawer.contains(el)) continue;
+      const rawText = (el.textContent || "").replace(/\s+/g, " ").trim();
+      const name = rawText.replace(/^[•*]\s*/, "").replace(/\s*[×✕]$/, "").trim();
+      if (!name) continue;
+      const path = el.getAttribute("data-workflow-path") || "";
+      const key = path || name;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const isActive =
+        el.getAttribute("aria-pressed") === "true" ||
+        el.classList.contains("p-togglebutton-checked") ||
+        el.classList.contains("active");
+      tabs.push({ key, path, name, isActive, wfObj: null, domEl: el });
+    }
+  }
+
+  tabs.sort((a, b) => Number(a.isActive) - Number(b.isActive));
+  return tabs;
+}
+
+function attachWorkflowTab(tabInfo) {
+  if (!tabInfo) return;
+  let wfJson = null;
+  try {
+    if (tabInfo.isActive) {
+      wfJson = app?.graph?.serialize ? app.graph.serialize() : getLiveGraphSnapshot();
+    } else if (tabInfo.wfObj) {
+      const w = tabInfo.wfObj;
+      wfJson = w.activeState || w.changeTracker?.activeState || w.initialState || null;
+      if (!wfJson && typeof w.content === "string" && w.content.trim().startsWith("{")) {
+        wfJson = JSON.parse(w.content);
+      }
+    }
+  } catch {
+    wfJson = null;
+  }
+
+  const jsonStr = wfJson ? JSON.stringify(wfJson, null, 2) : "";
+  const displayName = tabInfo.name || "Unsaved Workflow";
+  const att = {
+    id: `att_wftab_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+    name: displayName,
+    comfyFilename: "",
+    localPath: "",
+    kind: "workflow-tab",
+    tabKey: tabInfo.key || "",
+    tabPath: tabInfo.path || "",
+    tabName: displayName,
+    mimeType: "application/json",
+    size: jsonStr.length,
+    previewUrl: "",
+    textPreview: jsonStr
+      ? jsonStr.slice(0, 14000)
+      : `[ComfyUI 页签工作流引用: ${displayName}${tabInfo.path ? ` (${tabInfo.path})` : ""}]`
+  };
+  state.pendingAttachments.push(att);
+  renderAttachmentBar();
+  showToast(`已附加工作流页签：${displayName}（点击标签可跳转定位）`);
+}
+
+function focusWorkflowTab(tabKey, tabPath, tabName) {
+  let switched = false;
+  try {
+    const mgr = app?.extensionManager?.workflow || app?.workflowManager || null;
+    const rawList = mgr?.openWorkflows || mgr?.workflows || [];
+    if (Array.isArray(rawList) && rawList.length) {
+      const target = rawList.find((wf) => {
+        const k = String(wf?.key || "");
+        const p = String(wf?.path || wf?.fullFilename || "");
+        const n = String(wf?.filename || wf?.name || wf?.key || "").replace(/\.json$/i, "");
+        return (tabKey && k === tabKey) || (tabPath && p === tabPath) || (tabName && n === tabName);
+      });
+      if (target) {
+        if (typeof mgr.openWorkflow === "function") {
+          mgr.openWorkflow(target);
+          switched = true;
+        } else if (typeof mgr.focusWorkflow === "function") {
+          mgr.focusWorkflow(target);
+          switched = true;
+        } else if (typeof mgr.setActiveWorkflow === "function") {
+          mgr.setActiveWorkflow(target);
+          switched = true;
+        }
+      }
+    }
+  } catch {
+    switched = false;
+  }
+
+  if (!switched) {
+    const selectors = [
+      ".workflow-tabs-container .p-togglebutton",
+      ".comfyui-workflows-tabs .p-togglebutton",
+      ".workflow-tab",
+      "[data-workflow-path]"
+    ];
+    const els = Array.from(document.querySelectorAll(selectors.join(", ")));
+    const hit = els.find((el) => {
+      if (dom.drawer && dom.drawer.contains(el)) return false;
+      const p = el.getAttribute("data-workflow-path") || "";
+      const txt = (el.textContent || "").replace(/\s+/g, " ").replace(/^[•*]\s*/, "").replace(/\s*[×✕]$/, "").trim();
+      return (tabPath && p === tabPath) || (tabName && txt === tabName);
+    });
+    if (hit) {
+      hit.click();
+      switched = true;
+    }
+  }
+
+  showToast(
+    switched
+      ? `已定位到工作流页签：${tabName || tabKey || "工作流"}`
+      : `未找到对应工作流页签（可能已关闭）：${tabName || tabKey || "工作流"}`
+  );
+}
+
+function attachCurrentCanvasWorkflow() {
+  try {
+    const tabs = getOpenWorkflowTabs();
+    const active = tabs.find((t) => t.isActive);
+    if (active) {
+      attachWorkflowTab(active);
+      return;
+    }
+    const wf = app?.graph?.serialize ? app.graph.serialize() : getLiveGraphSnapshot();
+    const jsonStr = JSON.stringify(wf, null, 2);
+    const att = {
+      id: `att_wf_${Date.now()}`,
+      name: `Unsaved Workflow (${(wf?.nodes || []).length} nodes)`,
+      comfyFilename: "",
+      localPath: "",
+      kind: "workflow-tab",
+      tabKey: "",
+      tabPath: "",
+      tabName: "Unsaved Workflow",
+      mimeType: "application/json",
+      size: jsonStr.length,
+      previewUrl: "",
+      textPreview: jsonStr.slice(0, 14000)
+    };
+    state.pendingAttachments.push(att);
+    renderAttachmentBar();
+    showToast("已附加当前画布完整工作流 JSON");
+  } catch (err) {
+    showToast(`读取画布工作流失败: ${err?.message || err}`);
+  }
+}
+
+async function uploadLocalFile(file) {
+  if (!file) return;
+  state.uploadingCount += 1;
+  renderAttachmentBar();
+  try {
+    const fd = new FormData();
+    fd.append("file", file, file.name || "upload.png");
+    const r = await api.fetchApi(`${API_PREFIX}/upload`, {
+      method: "POST",
+      body: fd
+    });
+    const data = await r.json();
+    if (!data.ok || !data.attachment) {
+      throw new Error(data.error || "上传失败");
+    }
+    state.pendingAttachments.push(data.attachment);
+    showToast(
+      data.attachment.comfyFilename
+        ? `已上传 ${data.attachment.name}（已存入 ComfyUI input）`
+        : `已附加文件 ${data.attachment.name}`
+    );
+  } catch (err) {
+    showToast(`上传失败: ${err?.message || err}`);
+  } finally {
+    state.uploadingCount = Math.max(0, state.uploadingCount - 1);
+    renderAttachmentBar();
+  }
+}
+
+async function attachComfyAssetByName(filename, subfolder = "", type = "input") {
+  const comfyFn = subfolder ? `${subfolder}/${filename}` : filename;
+  const isImg = /\.(png|jpe?g|webp|gif|bmp)$/i.test(filename);
+  const previewUrl = isImg
+    ? `/view?filename=${encodeURIComponent(filename)}&subfolder=${encodeURIComponent(subfolder)}&type=${encodeURIComponent(type)}`
+    : "";
+  state.pendingAttachments.push({
+    id: `att_asset_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    name: filename,
+    comfyFilename: comfyFn,
+    localPath: "",
+    kind: isImg ? "image" : "file",
+    mimeType: isImg ? "image/png" : "application/octet-stream",
+    size: 0,
+    previewUrl,
+    textPreview: ""
+  });
+  renderAttachmentBar();
+  showToast(`已从资源面板拖入 ${filename}`);
+}
+
+function renderAttachmentBar() {
+  if (!dom.attachBar) return;
+  const items = state.pendingAttachments || [];
+  if (!items.length && !state.uploadingCount) {
+    dom.attachBar.classList.remove("has-items");
+    dom.attachBar.innerHTML = "";
+    return;
+  }
+  const chips = items.map((a) => {
+    if (a.kind === "workflow-tab" || a.tabName) {
+      const label = a.tabName || a.name;
+      return `
+        <span class="af-attach-chip wf-tab-chip" data-focus-wf-key="${escapeHtml(a.tabKey || "")}" data-focus-wf-path="${escapeHtml(a.tabPath || "")}" data-focus-wf-name="${escapeHtml(label)}" title="点击切换到工作流页签：${escapeHtml(label)}">
+          ${ICONS.workflow}
+          <span class="af-attach-name">${escapeHtml(label)}</span>
+          <button class="af-attach-rm" data-rm-att="${escapeHtml(a.id)}" title="移除">×</button>
+        </span>
+      `;
+    }
+    const thumb =
+      a.kind === "image" && a.previewUrl
+        ? `<img class="af-attach-thumb" src="${escapeHtml(a.previewUrl)}" alt="" />`
+        : `<span class="af-attach-icon">${a.kind === "workflow" ? "WF" : a.kind === "image" ? "IMG" : "FILE"}</span>`;
+    return `
+      <span class="af-attach-chip" title="${escapeHtml(a.comfyFilename || a.name)}">
+        ${thumb}
+        <span class="af-attach-name">${escapeHtml(a.name)}</span>
+        <button class="af-attach-rm" data-rm-att="${escapeHtml(a.id)}" title="移除">×</button>
+      </span>
+    `;
+  });
+  if (state.uploadingCount > 0) {
+    chips.push(`<span class="af-attach-chip"><span class="af-attach-name">上传中 (${state.uploadingCount})...</span></span>`);
+  }
+  dom.attachBar.innerHTML = chips.join("");
+  dom.attachBar.classList.add("has-items");
+}
+
+function renderSkillsView() {
+  if (!dom.skillsView) return;
+  const open = Boolean(state.skillsViewOpen);
+  dom.skillsView.classList.toggle("open", open);
+  dom.messages.style.display = open ? "none" : "";
+  dom.composerWrap.style.display = open ? "none" : "";
+  if (!open) return;
+
+  const userSkills = state.userSkills || [];
+  const builtinSkills = state.builtinSkills || [];
+  const all = [...userSkills, ...builtinSkills];
+  const selected = all.find((s) => s.id === state.selectedSkillId) || all[0] || null;
+
+  dom.skillsView.innerHTML = `
+    <button id="af-skills-back-btn" class="af-skills-back">‹ 技能</button>
+    <div class="af-skills-hero">
+      <h3>教智能体了解你的工作方式</h3>
+      <p>技能是当你的请求符合条件时智能体会遵循的指令。描述你的需求，智能体将为你创建技能</p>
+      <button id="af-open-skill-creator" class="af-skills-create-btn">${ICONS.sparkle}<span>使用智能体创建技能</span></button>
+      ${
+        state.skillCreatorOpen
+          ? `
+            <div class="af-skills-creator-box">
+              <textarea id="af-skill-creator-input" placeholder="例如：创建一个 /国风图标 技能，默认用 1024x1024、先扫描本地 Flux 模型、生成带透明背景的国风游戏道具图标..."></textarea>
+              <div class="af-skills-creator-actions">
+                <button id="af-cancel-skill-creator" class="af-btn-secondary" style="padding:5px 10px;font-size:12px;">取消</button>
+                <button id="af-submit-skill-creator" class="af-btn-primary" style="padding:5px 12px;font-size:12px;">交给智能体生成</button>
+              </div>
+            </div>
+          `
+          : ""
+      }
+    </div>
+    ${
+      userSkills.length
+        ? `
+          <div class="af-skills-section">
+            <div class="af-skills-section-title">你的技能 (${userSkills.length})</div>
+            <div class="af-skill-pills">
+              ${userSkills
+                .map(
+                  (s) =>
+                    `<button class="af-skill-pill ${selected?.id === s.id ? "active" : ""}" data-skill-id="${escapeHtml(s.id)}">${escapeHtml(s.command || "/" + s.name)}</button>`
+                )
+                .join("")}
+            </div>
+          </div>
+        `
+        : ""
+    }
+    <div class="af-skills-section">
+      <div class="af-skills-section-title">智能体自带的功能</div>
+      <div class="af-skills-section-desc">
+        内置于智能体的技能。当你的请求符合条件时，它会选择一项技能；你也可以在输入框键入直接使用一项技能。<code>/name</code>
+      </div>
+      <div class="af-skill-pills">
+        ${builtinSkills
+          .map(
+            (s) =>
+              `<button class="af-skill-pill ${selected?.id === s.id ? "active" : ""}" data-skill-id="${escapeHtml(s.id)}">${escapeHtml(s.command || "/" + s.name)}</button>`
+          )
+          .join("")}
+      </div>
+      ${
+        selected
+          ? `
+            <div class="af-skill-detail">
+              <div><span class="af-skill-detail-cmd">${escapeHtml(selected.command || "/" + selected.name)}</span>${escapeHtml(selected.summary || "")}</div>
+              <div class="af-skill-detail-actions">
+                <button class="af-mini-link" data-use-skill-cmd="${escapeHtml(selected.command || "/" + selected.name)}">在对话中使用 ${escapeHtml(selected.command || "/" + selected.name)} →</button>
+                ${
+                  !selected.builtin
+                    ? `<button class="af-mini-link" style="color:#f87171;" data-del-skill-id="${escapeHtml(selected.id)}">删除</button>`
+                    : ""
+                }
+              </div>
+            </div>
+          `
+          : ""
+      }
+    </div>
+  `;
+}
+
 function renderComposerPopover() {
+  if (dom.addBtn) dom.addBtn.classList.toggle("active", state.activePopover === "add" || state.activePopover === "workflow");
+  if (dom.skillsBtn) dom.skillsBtn.classList.toggle("active", state.activePopover === "skills");
+
+  if (state.activePopover === "add") {
+    dom.popoverSlot.innerHTML = `
+      <div class="af-popover left-aligned">
+        <div class="af-menu-list">
+          <button class="af-menu-item" data-add-act="assets">
+            <span class="af-menu-item-left">${ICONS.imageAsset}<span>从资源面板拖入资源</span></span>
+          </button>
+          <button class="af-menu-item" data-add-act="node">
+            <span class="af-menu-item-left">${ICONS.nodeHub}<span>引用当前节点</span></span>
+          </button>
+          <button class="af-menu-item" data-add-act="workflow">
+            <span class="af-menu-item-left">${ICONS.workflow}<span>工作流</span></span>
+            <span class="af-menu-chevron">›</span>
+          </button>
+          <button class="af-menu-item" data-add-act="skills">
+            <span class="af-menu-item-left">${ICONS.book}<span>技能</span></span>
+            <span class="af-menu-chevron">›</span>
+          </button>
+          <div class="af-menu-divider"></div>
+          <button class="af-menu-item" data-add-act="upload">
+            <span class="af-menu-item-left">${ICONS.paperclip}<span>上传图像或文件</span></span>
+          </button>
+        </div>
+      </div>
+    `;
+    return;
+  }
+
+  if (state.activePopover === "workflow") {
+    const tabs = getOpenWorkflowTabs();
+    cachedOpenWorkflowTabs = tabs;
+    const tabsHtml = tabs.length
+      ? `<div class="af-menu-scroll" style="max-height:170px;">
+          ${tabs
+            .map(
+              (t, idx) => `
+              <button class="af-menu-item" data-attach-wf-idx="${idx}" title="点击附加到聊天框：${escapeHtml(t.path || t.name)}">
+                <span class="af-menu-item-left">${ICONS.workflow}<span>${escapeHtml(t.name)}</span></span>
+                ${t.isActive ? `<span class="af-wf-tab-badge">当前</span>` : `<span class="af-wf-tab-badge">其他页签</span>`}
+              </button>
+            `
+            )
+            .join("")}
+        </div>`
+      : `<div class="af-menu-empty">未检测到已打开的工作流页签</div>`;
+    dom.popoverSlot.innerHTML = `
+      <div class="af-popover left-aligned" style="min-width:248px;">
+        <div class="af-menu-list">
+          <button class="af-menu-item" data-wf-act="back">
+            <span class="af-menu-item-left"><span style="opacity:0.7;">‹</span><span>返回</span></span>
+          </button>
+          <div class="af-menu-divider"></div>
+          <div class="af-menu-section">打开的工作流页签（点击附加）</div>
+          ${tabsHtml}
+          <div class="af-menu-divider"></div>
+          <button class="af-menu-item" data-wf-act="attach-current">
+            <span class="af-menu-item-left">${ICONS.workflow}<span>附加当前画布完整 JSON</span></span>
+          </button>
+          <button class="af-menu-item" data-wf-act="upload-json">
+            <span class="af-menu-item-left">${ICONS.paperclip}<span>上传本地 .json 工作流</span></span>
+          </button>
+        </div>
+      </div>
+    `;
+    return;
+  }
+
+  if (state.activePopover === "skills") {
+    const userSkills = state.userSkills || [];
+    const builtinSkills = state.builtinSkills || [];
+    dom.popoverSlot.innerHTML = `
+      <div class="af-popover left-aligned" style="min-width:214px;">
+        <div class="af-menu-section">你的技能</div>
+        ${
+          userSkills.length
+            ? `<div class="af-menu-scroll" style="max-height:110px;">
+                ${userSkills
+                  .map(
+                    (s) => `
+                    <button class="af-menu-item" data-pick-skill="${escapeHtml(s.command || "/" + s.name)}" title="${escapeHtml(s.summary || "")}">
+                      <span class="af-menu-item-left">${ICONS.book}<span>${escapeHtml(s.name)}</span></span>
+                    </button>
+                  `
+                  )
+                  .join("")}
+              </div>`
+            : `<div class="af-menu-empty">尚无技能</div>`
+        }
+        <div class="af-menu-divider"></div>
+        <div class="af-menu-section">内置技能</div>
+        <div class="af-menu-scroll">
+          ${builtinSkills
+            .map(
+              (s) => `
+              <button class="af-menu-item" data-pick-skill="${escapeHtml(s.command || "/" + s.name)}" title="${escapeHtml(s.summary || "")}">
+                <span class="af-menu-item-left">${ICONS.book}<span>${escapeHtml(s.name)}</span></span>
+              </button>
+            `
+            )
+            .join("")}
+        </div>
+        <div class="af-menu-divider"></div>
+        <button class="af-menu-item" data-open-skills-mgr="1">
+          <span class="af-menu-item-left">${ICONS.sliders}<span>管理技能</span></span>
+        </button>
+      </div>
+    `;
+    return;
+  }
+
   if (state.activePopover === "model") {
     const cfg = state.config || {};
     const mode = cfg.aiMode || "local";
@@ -984,13 +1856,14 @@ function renderComposerPopover() {
     ].join("");
 
     dom.popoverSlot.innerHTML = `
-      <div class="af-popover right-aligned" style="min-width:260px;">
+      <div class="af-popover right-aligned" style="min-width:270px;">
         <div class="af-pop-title">切换引擎、模型与推理强度</div>
         <div class="af-pop-row"><span>运行模式</span></div>
         <div class="af-seg-group">
           <button class="af-seg-btn ${mode === "local" && engine === "agy" ? "active" : ""}" data-quick-engine="agy">AGY</button>
           <button class="af-seg-btn ${mode === "local" && engine === "codex" ? "active" : ""}" data-quick-engine="codex">Codex</button>
           <button class="af-seg-btn ${mode === "local" && engine === "claude" ? "active" : ""}" data-quick-engine="claude">Claude</button>
+          <button class="af-seg-btn ${mode === "local" && engine === "gemini" ? "active" : ""}" data-quick-engine="gemini">Gemini</button>
           <button class="af-seg-btn ${mode === "api" ? "active" : ""}" data-quick-engine="api">API</button>
         </div>
         <div class="af-pop-row">
@@ -1072,6 +1945,8 @@ function renderComposerPopover() {
 function renderAll() {
   renderSessionSelect();
   renderMessages();
+  renderAttachmentBar();
+  renderSkillsView();
   updateComposerFooter();
   renderComposerPopover();
 }
@@ -1095,13 +1970,29 @@ function updateSuggestMenu() {
   let items = [];
 
   if (trigger === "/") {
-    items = SLASH_COMMANDS.filter((c) => c.cmd.toLowerCase().includes("/" + kw)).map((c) => ({
+    const cmdItems = SLASH_COMMANDS.filter((c) => c.cmd.toLowerCase().includes("/" + kw)).map((c) => ({
       key: c.cmd,
       desc: c.desc,
       insert: c.cmd,
       isCmd: true,
       cmdObj: c
     }));
+    const allSkills = [...(state.userSkills || []), ...(state.builtinSkills || [])];
+    const skillItems = allSkills
+      .filter(
+        (s) =>
+          !kw ||
+          (s.command || "").toLowerCase().includes(kw) ||
+          (s.name || "").toLowerCase().includes(kw) ||
+          (s.summary || "").toLowerCase().includes(kw)
+      )
+      .map((s) => ({
+        key: s.command || `/${s.name}`,
+        desc: `${s.builtin ? "技能" : "我的技能"} · ${s.summary || ""}`,
+        insert: `${s.command || `/${s.name}`} `,
+        isSkill: true
+      }));
+    items = [...skillItems, ...cmdItems].slice(0, 14);
   } else if (trigger === "@") {
     const snap = getLiveGraphSnapshot();
     items = snap.nodes
@@ -1164,6 +2055,7 @@ function applySuggestItem(idx) {
       dom.input.value = item.cmdObj.prompt;
     }
   }
+  syncInputBackdrop();
 }
 
 // =========================
@@ -1219,14 +2111,21 @@ async function cancelActiveGeneration() {
   }
 }
 
-async function sendPrompt(overrideText = null) {
+async function sendPrompt(overrideText = null, extraOpts = {}) {
   if (state.isSending) {
     await cancelActiveGeneration();
     return;
   }
 
   let text = (overrideText !== null ? overrideText : dom.input.value).trim();
-  if (!text) return;
+  const attachmentsToSend = Array.isArray(extraOpts.attachments)
+    ? extraOpts.attachments
+    : [...state.pendingAttachments];
+
+  if (!text && !attachmentsToSend.length) return;
+  if (!text && attachmentsToSend.length) {
+    text = "请查看我附带的资源文件并协助处理";
+  }
 
   if (text === "/compact") {
     dom.input.value = "";
@@ -1240,15 +2139,35 @@ async function sendPrompt(overrideText = null) {
   const macroHit = macros.find((m) => text === `;${m.name}`);
   if (macroHit) text = macroHit.text;
 
+  const matchedSkills = matchSkillsInText(text);
+  const activeSkills = [
+    ...new Set([
+      ...matchedSkills.map((s) => s.id),
+      ...(Array.isArray(extraOpts.activeSkills) ? extraOpts.activeSkills : [])
+    ])
+  ];
+
   const session = getActiveSession();
   if (session.messages.length === 0) {
     session.title = text.slice(0, 20);
   }
 
+  const storedAttachments = attachmentsToSend.map((a) => ({
+    id: a.id,
+    name: a.name,
+    comfyFilename: a.comfyFilename || "",
+    kind: a.kind || "file",
+    previewUrl: a.previewUrl || "",
+    tabKey: a.tabKey || "",
+    tabPath: a.tabPath || "",
+    tabName: a.tabName || ""
+  }));
+
   const userMsg = {
     id: `u_${Date.now()}`,
     role: "user",
     content: text,
+    attachments: storedAttachments,
     createdAt: new Date().toISOString(),
     bookmarked: false
   };
@@ -1271,6 +2190,11 @@ async function sendPrompt(overrideText = null) {
   session.updatedAt = new Date().toISOString();
   if (overrideText === null) dom.input.value = "";
   dom.input.style.height = "auto";
+  syncInputBackdrop();
+  hideSkillTooltip();
+  if (!extraOpts.attachments) {
+    state.pendingAttachments = [];
+  }
   state.isSending = true;
   state.liveSpeed = null;
   state.activePopover = null;
@@ -1297,7 +2221,9 @@ async function sendPrompt(overrideText = null) {
       body: JSON.stringify({
         sessionId: session.id,
         messages: payloadMsgs,
-        graphSnapshot: getLiveGraphSnapshot()
+        graphSnapshot: getLiveGraphSnapshot(),
+        attachments: attachmentsToSend,
+        activeSkills
       }),
       signal: state.abortController.signal
     });
@@ -1345,6 +2271,10 @@ async function sendPrompt(overrideText = null) {
             if (ev.targetNodeId != null) st.targetNodeId = ev.targetNodeId;
           }
           renderMessages();
+        } else if (ev.type === "skill_saved" && ev.skill) {
+          fetchSkills().then(() => {
+            showToast(`已创建技能 ${ev.skill.command}，可在技能面板或输入 ${ev.skill.command} 使用`);
+          });
         } else if (ev.type === "canvas_tool_call") {
           const toolRes = await executeNativeGraphTool(ev.name, ev.args);
           await api.fetchApi(`${API_PREFIX}/tool_result`, {
@@ -1443,6 +2373,7 @@ function openSettingsModal() {
   q("#af-set-api-model").value = ap.model || "gpt-4o";
   q("#af-set-effort").value = cfg.effort || "medium";
   q("#af-set-ctx-limit").value = cfg.contextLimit || 200000;
+  q("#af-set-workspace-access").value = cfg.workspaceAccess || "readwrite";
 
   const loadLocalModelsInModal = async (refresh = false) => {
     const btn = q("#af-set-local-fetch");
@@ -1518,18 +2449,51 @@ function openSettingsModal() {
 
 function bindEvents() {
   let resizing = false;
+  let resizeRaf = null;
   dom.resizeHandle.addEventListener("mousedown", (e) => {
     resizing = true;
+    document.documentElement.classList.add("af-workspace-resizing");
     e.preventDefault();
   });
   window.addEventListener("mousemove", (e) => {
     if (!resizing) return;
-    const w = Math.min(window.innerWidth * 0.82, Math.max(380, window.innerWidth - e.clientX));
+    const w = Math.round(Math.min(window.innerWidth * 0.82, Math.max(380, window.innerWidth - e.clientX)));
     dom.drawer.style.width = `${w}px`;
+    if (state.open) {
+      document.documentElement.style.setProperty("--af-drawer-offset", `${w}px`);
+    }
     updateComposerFooter();
+    if (!resizeRaf) {
+      resizeRaf = requestAnimationFrame(() => {
+        resizeRaf = null;
+        triggerComfyCanvasResize();
+      });
+    }
   });
   window.addEventListener("mouseup", () => {
+    if (!resizing) return;
     resizing = false;
+    document.documentElement.classList.remove("af-workspace-resizing");
+    const w = Math.round(dom.drawer.getBoundingClientRect().width || 490);
+    try {
+      localStorage.setItem(DRAWER_WIDTH_KEY, String(w));
+    } catch {
+      // ignore
+    }
+    syncWorkspaceLayout(false);
+  });
+  window.addEventListener("resize", () => {
+    if (!state.open || resizing) return;
+    const maxW = Math.round(window.innerWidth * 0.82);
+    const curW = Math.round(dom.drawer.getBoundingClientRect().width || 490);
+    if (curW > maxW && maxW >= 380) {
+      dom.drawer.style.width = `${maxW}px`;
+    }
+    const finalW = Math.round(dom.drawer.getBoundingClientRect().width || 490);
+    document.documentElement.style.setProperty("--af-drawer-offset", `${finalW}px`);
+  });
+  window.addEventListener("beforeunload", () => {
+    flushSessionsToServer(true);
   });
 
   window.addEventListener("keydown", (e) => {
@@ -1608,7 +2572,44 @@ function bindEvents() {
   dom.input.addEventListener("input", () => {
     dom.input.style.height = "auto";
     dom.input.style.height = Math.min(180, dom.input.scrollHeight) + "px";
+    syncInputBackdrop();
     updateSuggestMenu();
+  });
+  dom.input.addEventListener("scroll", () => {
+    if (dom.inputBackdrop) dom.inputBackdrop.scrollTop = dom.input.scrollTop;
+  });
+  dom.input.addEventListener("mousemove", (e) => {
+    if (!dom.inputBackdrop) return;
+    const tokens = dom.inputBackdrop.querySelectorAll(".af-skill-token");
+    for (const el of tokens) {
+      const rects = el.getClientRects();
+      for (const r of rects) {
+        if (e.clientX >= r.left - 2 && e.clientX <= r.right + 2 && e.clientY >= r.top - 2 && e.clientY <= r.bottom + 2) {
+          const sk = findSkillByCommand(el.dataset.skillCmd || el.textContent);
+          if (sk) {
+            dom.input.style.cursor = "pointer";
+            showSkillTooltip(sk, r);
+            return;
+          }
+        }
+      }
+    }
+    dom.input.style.cursor = "";
+    hideSkillTooltip();
+  });
+  dom.input.addEventListener("mouseleave", () => {
+    dom.input.style.cursor = "";
+    hideSkillTooltip();
+  });
+  dom.messages.addEventListener("mouseover", (e) => {
+    const tok = e.target.closest(".af-skill-token");
+    if (!tok) return;
+    const sk = findSkillByCommand(tok.dataset.skillCmd || tok.textContent);
+    if (sk) showSkillTooltip(sk, tok.getBoundingClientRect());
+  });
+  dom.messages.addEventListener("mouseout", (e) => {
+    const tok = e.target.closest(".af-skill-token");
+    if (tok && !tok.contains(e.relatedTarget)) hideSkillTooltip();
   });
   dom.input.addEventListener("keydown", (e) => {
     if (dom.suggestMenu.classList.contains("open") && state.suggestItems.length) {
@@ -1648,12 +2649,160 @@ function bindEvents() {
   const insertTrigger = (ch) => {
     const v = dom.input.value;
     dom.input.value = v && !v.endsWith(" ") ? `${v} ${ch}` : `${v}${ch}`;
+    syncInputBackdrop();
     dom.input.focus();
     updateSuggestMenu();
   };
   dom.triggerAt.onclick = () => insertTrigger("@");
   dom.triggerMacro.onclick = () => insertTrigger(";");
   dom.triggerSlash.onclick = () => insertTrigger("/");
+
+  dom.addBtn.onclick = (e) => {
+    e.stopPropagation();
+    state.activePopover = state.activePopover === "add" ? null : "add";
+    renderComposerPopover();
+  };
+  dom.skillsBtn.onclick = (e) => {
+    e.stopPropagation();
+    state.activePopover = state.activePopover === "skills" ? null : "skills";
+    renderComposerPopover();
+  };
+
+  dom.fileInput.onchange = async () => {
+    const files = Array.from(dom.fileInput.files || []);
+    dom.fileInput.value = "";
+    for (const f of files) {
+      await uploadLocalFile(f);
+    }
+  };
+  dom.wfFileInput.onchange = async () => {
+    const files = Array.from(dom.wfFileInput.files || []);
+    dom.wfFileInput.value = "";
+    for (const f of files) {
+      await uploadLocalFile(f);
+    }
+  };
+
+  dom.attachBar.addEventListener("click", (e) => {
+    const rm = e.target.closest("[data-rm-att]");
+    if (rm) {
+      e.stopPropagation();
+      const id = rm.dataset.rmAtt;
+      state.pendingAttachments = state.pendingAttachments.filter((a) => a.id !== id);
+      renderAttachmentBar();
+      return;
+    }
+    const wfPill = e.target.closest("[data-focus-wf-name]");
+    if (wfPill) {
+      focusWorkflowTab(wfPill.dataset.focusWfKey || "", wfPill.dataset.focusWfPath || "", wfPill.dataset.focusWfName || "");
+    }
+  });
+
+  const handleDropData = async (e) => {
+    e.preventDefault();
+    dom.composerBox.classList.remove("drag-over");
+    const dt = e.dataTransfer;
+    if (!dt) return;
+    const files = Array.from(dt.files || []);
+    if (files.length) {
+      for (const f of files) {
+        await uploadLocalFile(f);
+      }
+      return;
+    }
+    const rawHtml = dt.getData("text/html") || "";
+    const rawUri = dt.getData("text/uri-list") || dt.getData("text/plain") || "";
+    const combined = `${rawHtml} ${rawUri}`;
+    const viewMatch = combined.match(/\/view\?([^"'<>\s]+)/i);
+    if (viewMatch) {
+      const sp = new URLSearchParams(viewMatch[1].replace(/&amp;/g, "&"));
+      const fn = sp.get("filename");
+      const sub = sp.get("subfolder") || "";
+      const tp = sp.get("type") || "input";
+      if (fn) {
+        await attachComfyAssetByName(fn, sub, tp);
+        return;
+      }
+    }
+  };
+
+  for (const target of [dom.composerBox, dom.messages]) {
+    target.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      dom.composerBox.classList.add("drag-over");
+    });
+    target.addEventListener("dragleave", (e) => {
+      if (!dom.composerBox.contains(e.relatedTarget)) {
+        dom.composerBox.classList.remove("drag-over");
+      }
+    });
+    target.addEventListener("drop", handleDropData);
+  }
+
+  dom.input.addEventListener("paste", async (e) => {
+    const items = Array.from(e.clipboardData?.items || []);
+    const imgItems = items.filter((it) => it.kind === "file" && it.type.startsWith("image/"));
+    if (!imgItems.length) return;
+    e.preventDefault();
+    for (const it of imgItems) {
+      const file = it.getAsFile();
+      if (file) await uploadLocalFile(file);
+    }
+  });
+
+  dom.skillsView.addEventListener("click", async (e) => {
+    if (e.target.closest("#af-skills-back-btn")) {
+      state.skillsViewOpen = false;
+      state.skillCreatorOpen = false;
+      renderSkillsView();
+      return;
+    }
+    if (e.target.closest("#af-open-skill-creator")) {
+      state.skillCreatorOpen = !state.skillCreatorOpen;
+      renderSkillsView();
+      if (state.skillCreatorOpen) {
+        setTimeout(() => dom.skillsView.querySelector("#af-skill-creator-input")?.focus(), 30);
+      }
+      return;
+    }
+    if (e.target.closest("#af-cancel-skill-creator")) {
+      state.skillCreatorOpen = false;
+      renderSkillsView();
+      return;
+    }
+    if (e.target.closest("#af-submit-skill-creator")) {
+      const ta = dom.skillsView.querySelector("#af-skill-creator-input");
+      const req = (ta?.value || "").trim();
+      if (!req) {
+        showToast("请先描述你希望技能如何帮你工作");
+        return;
+      }
+      await startAgentCreateSkill(req);
+      return;
+    }
+    const pill = e.target.closest("[data-skill-id]");
+    if (pill) {
+      state.selectedSkillId = pill.dataset.skillId;
+      renderSkillsView();
+      return;
+    }
+    const useBtn = e.target.closest("[data-use-skill-cmd]");
+    if (useBtn) {
+      const cmd = useBtn.dataset.useSkillCmd;
+      state.skillsViewOpen = false;
+      state.skillCreatorOpen = false;
+      renderSkillsView();
+      dom.input.value = `${cmd} ${dom.input.value.trimStart()}`;
+      syncInputBackdrop();
+      dom.input.focus();
+      return;
+    }
+    const delBtn = e.target.closest("[data-del-skill-id]");
+    if (delBtn) {
+      await deleteUserSkill(delBtn.dataset.delSkillId);
+      return;
+    }
+  });
 
   dom.modelPill.onclick = (e) => {
     e.stopPropagation();
@@ -1676,6 +2825,73 @@ function bindEvents() {
 
   dom.popoverSlot.addEventListener("click", async (e) => {
     e.stopPropagation();
+    const addAct = e.target.closest("[data-add-act]");
+    if (addAct) {
+      const act = addAct.dataset.addAct;
+      if (act === "assets") {
+        state.activePopover = null;
+        renderComposerPopover();
+        openComfyAssetsPanel();
+      } else if (act === "node") {
+        state.activePopover = null;
+        renderComposerPopover();
+        insertSelectedNodesOrTriggerAt();
+      } else if (act === "workflow") {
+        state.activePopover = "workflow";
+        renderComposerPopover();
+      } else if (act === "skills") {
+        state.activePopover = "skills";
+        renderComposerPopover();
+      } else if (act === "upload") {
+        state.activePopover = null;
+        renderComposerPopover();
+        dom.fileInput.click();
+      }
+      return;
+    }
+    const attachWfTab = e.target.closest("[data-attach-wf-idx]");
+    if (attachWfTab) {
+      const idx = Number(attachWfTab.dataset.attachWfIdx);
+      const tabInfo = cachedOpenWorkflowTabs[idx];
+      state.activePopover = null;
+      renderComposerPopover();
+      if (tabInfo) attachWorkflowTab(tabInfo);
+      return;
+    }
+    const wfAct = e.target.closest("[data-wf-act]");
+    if (wfAct) {
+      const act = wfAct.dataset.wfAct;
+      state.activePopover = null;
+      renderComposerPopover();
+      if (act === "upload-json") {
+        dom.wfFileInput.click();
+      } else if (act === "attach-current") {
+        attachCurrentCanvasWorkflow();
+      } else if (act === "back") {
+        state.activePopover = "add";
+        renderComposerPopover();
+      }
+      return;
+    }
+    const pickSk = e.target.closest("[data-pick-skill]");
+    if (pickSk) {
+      const cmd = pickSk.dataset.pickSkill;
+      state.activePopover = null;
+      renderComposerPopover();
+      const cur = dom.input.value.trimStart();
+      dom.input.value = cur.startsWith(cmd) ? cur : `${cmd} ${cur}`;
+      syncInputBackdrop();
+      dom.input.focus();
+      return;
+    }
+    if (e.target.closest("[data-open-skills-mgr]")) {
+      state.activePopover = null;
+      state.skillsViewOpen = true;
+      state.skillCreatorOpen = false;
+      renderComposerPopover();
+      renderSkillsView();
+      return;
+    }
     if (e.target.closest("[data-refresh-models]")) {
       await loadQuickModels(true);
       return;
@@ -1721,6 +2937,11 @@ function bindEvents() {
   });
 
   dom.messages.addEventListener("click", (e) => {
+    const wfPill = e.target.closest("[data-focus-wf-name]");
+    if (wfPill) {
+      focusWorkflowTab(wfPill.dataset.focusWfKey || "", wfPill.dataset.focusWfPath || "", wfPill.dataset.focusWfName || "");
+      return;
+    }
     const quick = e.target.closest("[data-quick]");
     if (quick) {
       sendPrompt(quick.dataset.quick);
@@ -1750,6 +2971,7 @@ function bindEvents() {
       setTimeout(() => (btn.innerHTML = ICONS.copy), 1200);
     } else if (act === "quote") {
       dom.input.value = `> ${(msg.content || "").split("\n")[0]}\n\n${dom.input.value}`;
+      syncInputBackdrop();
       dom.input.focus();
     } else if (act === "bookmark") {
       msg.bookmarked = !msg.bookmarked;
@@ -1793,6 +3015,7 @@ function bindEvents() {
       aiMode: q("#af-set-mode").value,
       effort: q("#af-set-effort").value,
       contextLimit: Number(q("#af-set-ctx-limit").value) || 200000,
+      workspaceAccess: q("#af-set-workspace-access").value,
       proxyUrl: q("#af-set-proxy").value.trim(),
       localSubscription: {
         engine: q("#af-set-engine").value,
@@ -1816,7 +3039,15 @@ app.registerExtension({
   async setup() {
     loadSessions();
     buildUI();
-    await fetchConfig();
+    try {
+      const savedW = Number(localStorage.getItem(DRAWER_WIDTH_KEY));
+      if (Number.isFinite(savedW) && savedW >= 380) {
+        dom.drawer.style.width = `${Math.min(window.innerWidth * 0.82, savedW)}px`;
+      }
+    } catch {
+      // ignore
+    }
+    await Promise.all([fetchConfig(), fetchSkills(), syncSessionsFromServer()]);
     renderAll();
   }
 });

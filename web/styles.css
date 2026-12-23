@@ -53,7 +53,7 @@
   min-width: 380px;
   max-width: 82vw;
   z-index: 9999;
-  display: none;
+  display: flex;
   flex-direction: column;
   background-color: var(--t3-bg);
   background-image: radial-gradient(rgba(255, 255, 255, 0.065) 1px, transparent 1px);
@@ -64,12 +64,57 @@
   font-size: 13.5px;
   line-height: 1.62;
   box-shadow: -12px 0 38px rgba(0, 0, 0, 0.55);
+  transform: translateX(100%);
+  visibility: hidden;
+  pointer-events: none;
+  transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), visibility 0.22s ease;
 }
 #af-drawer.open {
-  display: flex;
+  transform: translateX(0);
+  visibility: visible;
+  pointer-events: auto;
+}
+html.af-workspace-resizing #af-drawer {
+  transition: none !important;
 }
 #af-drawer * {
   box-sizing: border-box;
+}
+
+/* Push ComfyUI workspace alongside the right-side chat drawer */
+html.af-workspace-pushed body {
+  width: calc(100vw - var(--af-drawer-offset, 0px)) !important;
+  max-width: calc(100vw - var(--af-drawer-offset, 0px)) !important;
+  overflow-x: hidden;
+}
+html.af-workspace-pushed #vue-app,
+html.af-workspace-pushed #app,
+html.af-workspace-pushed .comfyui-body-top,
+html.af-workspace-pushed .comfyui-body-bottom,
+html.af-workspace-pushed .graph-canvas-container {
+  width: calc(100vw - var(--af-drawer-offset, 0px)) !important;
+  max-width: calc(100vw - var(--af-drawer-offset, 0px)) !important;
+}
+html.af-workspace-pushed .comfyui-body-right {
+  right: var(--af-drawer-offset, 0px) !important;
+}
+html.af-workspace-animating body,
+html.af-workspace-animating #vue-app,
+html.af-workspace-animating #app,
+html.af-workspace-animating .comfyui-body-top,
+html.af-workspace-animating .comfyui-body-bottom,
+html.af-workspace-animating .comfyui-body-right,
+html.af-workspace-animating .graph-canvas-container {
+  transition: width 0.22s cubic-bezier(0.22, 1, 0.36, 1), max-width 0.22s cubic-bezier(0.22, 1, 0.36, 1), right 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+html.af-workspace-resizing body,
+html.af-workspace-resizing #vue-app,
+html.af-workspace-resizing #app,
+html.af-workspace-resizing .comfyui-body-top,
+html.af-workspace-resizing .comfyui-body-bottom,
+html.af-workspace-resizing .comfyui-body-right,
+html.af-workspace-resizing .graph-canvas-container {
+  transition: none !important;
 }
 
 #af-resize-handle {
@@ -810,28 +855,44 @@
 .af-send-btn {
   width: 30px;
   height: 30px;
-  border-radius: 50%;
-  border: none;
-  background: #f4f4f6;
-  color: #161618;
+  border-radius: 9px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.11);
+  color: var(--t3-text);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  transition: opacity 0.14s, transform 0.14s, background 0.14s;
+  transition: opacity 0.14s, background 0.14s, border-color 0.14s, color 0.14s;
   flex-shrink: 0;
 }
+.af-send-btn svg {
+  width: 15px;
+  height: 15px;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
 .af-send-btn:hover {
-  transform: scale(1.04);
+  background: rgba(255, 255, 255, 0.2);
+  border-color: rgba(255, 255, 255, 0.24);
+  color: #fff;
 }
 .af-send-btn:disabled {
   opacity: 0.35;
   cursor: not-allowed;
-  transform: none;
 }
 .af-send-btn.stop {
-  background: var(--t3-red);
-  color: #fff;
+  background: rgba(248, 113, 113, 0.18);
+  border-color: rgba(248, 113, 113, 0.45);
+  color: var(--t3-red);
+}
+.af-send-btn.stop:hover {
+  background: rgba(248, 113, 113, 0.28);
+  border-color: rgba(248, 113, 113, 0.65);
+  color: #fca5a5;
 }
 
 /* Settings Modal */
@@ -1019,4 +1080,545 @@ mark.af-find-hit {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* Composer Left Action Buttons (+ & Skills Book) */
+.af-tool-btn {
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--t3-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.14s, color 0.14s, border-color 0.14s;
+  flex-shrink: 0;
+}
+.af-tool-btn svg {
+  width: 16px;
+  height: 16px;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 1.85;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.af-tool-btn.primary-plus {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--t3-text);
+}
+.af-tool-btn:hover,
+.af-tool-btn.active {
+  background: rgba(255, 255, 255, 0.14);
+  color: #fff;
+  border-color: rgba(255, 255, 255, 0.12);
+}
+
+/* Comfy Cloud style + & Skills Menus (Fig 1 & Fig 2) */
+.af-popover.left-aligned {
+  left: 0;
+  right: auto;
+  min-width: 224px;
+  padding: 6px;
+  border-radius: 12px;
+  background: #1a1a1f;
+}
+.af-menu-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.af-menu-scroll {
+  max-height: 220px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.af-menu-scroll::-webkit-scrollbar {
+  width: 5px;
+}
+.af-menu-scroll::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.16);
+  border-radius: 3px;
+}
+.af-menu-section {
+  padding: 6px 10px 4px;
+  font-size: 11.5px;
+  color: var(--t3-dim);
+  font-weight: 500;
+}
+.af-menu-empty {
+  padding: 6px 10px 8px;
+  font-size: 12.5px;
+  color: var(--t3-dim);
+}
+.af-menu-divider {
+  height: 1px;
+  background: rgba(255, 255, 255, 0.09);
+  margin: 5px 4px;
+}
+.af-menu-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: none;
+  background: transparent;
+  color: var(--t3-text);
+  font-size: 13px;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.12s;
+}
+.af-menu-item:hover {
+  background: rgba(255, 255, 255, 0.09);
+}
+.af-menu-item-left {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+.af-menu-item-left span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.af-menu-item svg {
+  width: 16px;
+  height: 16px;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  flex-shrink: 0;
+  opacity: 0.88;
+}
+.af-menu-chevron {
+  opacity: 0.55;
+  font-size: 13px;
+  flex-shrink: 0;
+}
+
+/* Attachments Preview Bar & Message Attachments */
+.af-composer-box.drag-over {
+  border-color: var(--t3-accent);
+  box-shadow: 0 0 0 2px rgba(96, 165, 250, 0.25);
+  background: rgba(96, 165, 250, 0.06);
+}
+.af-attach-bar {
+  display: none;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-bottom: 4px;
+}
+.af-attach-bar.has-items {
+  display: flex;
+}
+.af-attach-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 210px;
+  padding: 4px 7px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  color: var(--t3-text);
+  font-size: 11.5px;
+}
+.af-attach-thumb {
+  width: 24px;
+  height: 24px;
+  border-radius: 5px;
+  object-fit: cover;
+  flex-shrink: 0;
+  background: #111;
+}
+.af-attach-icon {
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  background: rgba(96, 165, 250, 0.16);
+  color: var(--t3-accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+.af-attach-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.af-attach-rm {
+  border: none;
+  background: transparent;
+  color: var(--t3-muted);
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 13px;
+  line-height: 1;
+}
+.af-attach-rm:hover {
+  color: var(--t3-red);
+}
+.af-msg-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 6px;
+  justify-content: flex-end;
+}
+.af-msg-att-img {
+  width: 68px;
+  height: 68px;
+  border-radius: 8px;
+  object-fit: cover;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+}
+.af-msg-att-file {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  font-size: 11.5px;
+  color: var(--t3-text);
+}
+
+/* Skills Management View (Fig 3) */
+#af-skills-view {
+  display: none;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 10px 18px 20px;
+}
+#af-skills-view.open {
+  display: flex;
+}
+.af-skills-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: none;
+  background: transparent;
+  color: var(--t3-muted);
+  font-size: 13px;
+  cursor: pointer;
+  padding: 4px 2px;
+  margin-bottom: 14px;
+  align-self: flex-start;
+}
+.af-skills-back:hover {
+  color: #fff;
+}
+.af-skills-hero {
+  text-align: center;
+  padding: 18px 10px 22px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+.af-skills-hero h3 {
+  margin: 0 0 8px;
+  font-size: 16.5px;
+  font-weight: 600;
+  color: #fff;
+}
+.af-skills-hero p {
+  margin: 0 auto 16px;
+  max-width: 310px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--t3-muted);
+}
+.af-skills-create-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 9px 16px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: #232329;
+  color: #f4f4f6;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.14s, border-color 0.14s;
+}
+.af-skills-create-btn:hover {
+  background: #2c2c34;
+  border-color: rgba(96, 165, 250, 0.55);
+}
+.af-skills-creator-box {
+  margin-top: 14px;
+  padding: 12px;
+  border-radius: 12px;
+  background: #1b1b20;
+  border: 1px solid var(--t3-border-strong);
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.af-skills-creator-box textarea {
+  width: 100%;
+  min-height: 68px;
+  resize: vertical;
+  border-radius: 8px;
+  border: 1px solid var(--t3-border);
+  background: var(--t3-bg);
+  color: var(--t3-text);
+  padding: 8px 10px;
+  font-family: var(--t3-font);
+  font-size: 12.5px;
+  outline: none;
+  box-sizing: border-box;
+}
+.af-skills-creator-box textarea:focus {
+  border-color: var(--t3-accent);
+}
+.af-skills-creator-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.af-skills-section {
+  padding-top: 16px;
+}
+.af-skills-section-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: #e4e4e7;
+  margin-bottom: 6px;
+}
+.af-skills-section-desc {
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--t3-muted);
+  margin-bottom: 12px;
+}
+.af-skills-section-desc code {
+  font-family: var(--t3-mono);
+  color: #d4d4d8;
+  background: rgba(255, 255, 255, 0.08);
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+.af-skill-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin-bottom: 12px;
+}
+.af-skill-pill {
+  padding: 5px 11px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: #232329;
+  color: #e4e4e7;
+  font-family: var(--t3-mono);
+  font-size: 12px;
+  cursor: pointer;
+  transition: all 0.13s;
+}
+.af-skill-pill:hover {
+  background: #2c2c35;
+  border-color: rgba(255, 255, 255, 0.22);
+}
+.af-skill-pill.active {
+  background: rgba(96, 165, 250, 0.18);
+  border-color: rgba(96, 165, 250, 0.6);
+  color: #fff;
+}
+.af-skill-detail {
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: #1c1c21;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--t3-muted);
+}
+.af-skill-detail-cmd {
+  font-family: var(--t3-mono);
+  font-weight: 700;
+  color: #fff;
+  margin-right: 6px;
+}
+.af-skill-detail-actions {
+  margin-top: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.af-toast {
+  position: absolute;
+  left: 16px;
+  right: 16px;
+  bottom: 92px;
+  z-index: 40;
+  padding: 8px 12px;
+  border-radius: 9px;
+  background: rgba(30, 32, 42, 0.96);
+  border: 1px solid rgba(96, 165, 250, 0.45);
+  color: #e4e4e7;
+  font-size: 12px;
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.5);
+  pointer-events: none;
+  opacity: 0;
+  transform: translateY(6px);
+  transition: opacity 0.18s, transform 0.18s;
+}
+.af-toast.show {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+/* Input Backdrop Mirror for Inline Highlighted /skill Commands */
+.af-input-stage {
+  position: relative;
+  width: 100%;
+}
+.af-input-backdrop {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+  white-space: pre-wrap;
+  word-wrap: break-word;
+  overflow-wrap: break-word;
+  font-family: var(--t3-font);
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--t3-text);
+  margin: 0;
+  padding: 0;
+  border: none;
+  box-sizing: border-box;
+  z-index: 1;
+}
+.af-composer-box textarea.af-mirror-active {
+  position: relative;
+  z-index: 2;
+  color: transparent;
+  caret-color: var(--t3-text);
+  background: transparent;
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+.af-composer-box textarea.af-mirror-active::selection {
+  background: rgba(96, 165, 250, 0.35);
+  color: transparent;
+}
+.af-skill-token {
+  color: #f59e0b;
+  text-decoration: underline;
+  text-decoration-color: rgba(245, 158, 11, 0.85);
+  text-underline-offset: 3px;
+  text-decoration-thickness: 1.5px;
+  font-weight: 500;
+  cursor: pointer;
+  border-radius: 3px;
+}
+.af-skill-token:hover {
+  color: #fbbf24;
+  background: rgba(245, 158, 11, 0.12);
+}
+
+/* Floating Skill Detail Tooltip (Fig 2) */
+#af-skill-tooltip {
+  position: fixed;
+  z-index: 10020;
+  max-width: 310px;
+  padding: 11px 14px;
+  border-radius: 12px;
+  background: #1a1a1f;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.65);
+  color: #d4d4d8;
+  font-family: var(--t3-font);
+  font-size: 12.5px;
+  line-height: 1.55;
+  pointer-events: none;
+  display: none;
+}
+#af-skill-tooltip.open {
+  display: block;
+}
+.af-skill-tip-cmd {
+  font-family: var(--t3-mono);
+  font-size: 12px;
+  font-weight: 700;
+  color: #f59e0b;
+  margin-bottom: 4px;
+}
+
+/* Clickable Workflow Tab Pill (Fig 1) */
+.af-attach-chip.wf-tab-chip {
+  background: #2b2b33;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 8px;
+  padding: 4px 9px;
+  gap: 6px;
+  max-width: 250px;
+  cursor: pointer;
+  transition: background 0.14s, border-color 0.14s;
+}
+.af-attach-chip.wf-tab-chip:hover {
+  background: #353540;
+  border-color: rgba(96, 165, 250, 0.55);
+}
+.af-attach-chip.wf-tab-chip svg,
+.af-msg-att-wf svg {
+  width: 14px;
+  height: 14px;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 1.85;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  flex-shrink: 0;
+  opacity: 0.9;
+}
+.af-msg-att-wf {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 8px;
+  background: #2b2b33;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  font-size: 12.5px;
+  font-weight: 500;
+  color: #f4f4f6;
+  cursor: pointer;
+  transition: background 0.14s, border-color 0.14s;
+}
+.af-msg-att-wf:hover {
+  background: #363642;
+  border-color: rgba(96, 165, 250, 0.6);
+}
+.af-wf-tab-badge {
+  font-size: 10.5px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(96, 165, 250, 0.16);
+  color: var(--t3-accent);
+  flex-shrink: 0;
 }

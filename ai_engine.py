@@ -1,4 +1,6 @@
 import asyncio
+import base64
+import fnmatch
 import json
 import os
 import re
@@ -179,6 +181,104 @@ COMFY_TOOLS = [
             "parameters": {"type": "object", "properties": {}},
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "save_user_skill",
+            "description": "创建或更新一条用户自定义技能（命令），保存后用户可在界面直接点选或在输入框输入 /技能名 调用。当用户要求创建技能时务必调用此工具。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "技能简短名称（中英文均可，如 国风图标、电商换背景、anime-poster）"},
+                    "command": {"type": "string", "description": "可选触发命令，如 /国风图标（留空自动根据 name 生成）"},
+                    "summary": {"type": "string", "description": "1~2 句话描述何时启用该技能及核心作用"},
+                    "instructions": {"type": "string", "description": "智能体执行该技能时必须遵循的详细步骤、参数偏好、节点习惯与输出规范"},
+                },
+                "required": ["name", "summary", "instructions"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_comfy_dir",
+            "description": "列出 ComfyUI 安装目录内指定相对路径下的子目录与文件（如 custom_nodes、input、output、user）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "相对于 ComfyUI 安装根目录的路径，留空或 '.' 表示根目录"},
+                    "pattern": {"type": "string", "description": "可选文件名通配符过滤，如 *.py、*.yaml、*.json"},
+                    "max_entries": {"type": "integer", "description": "最多返回条目数，默认 100"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_comfy_files",
+            "description": "在 ComfyUI 安装目录指定相对路径下搜索文件内容关键词（适合定位自定义节点源码、配置项或日志报错）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "要搜索的关键字（不区分大小写）"},
+                    "path": {"type": "string", "description": "相对目录或文件路径，如 custom_nodes/某个插件"},
+                    "file_pattern": {"type": "string", "description": "可选文件名通配符，如 *.py、*.js、*.json"},
+                    "max_results": {"type": "integer", "description": "最多返回匹配行数，默认 30"},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_comfy_file",
+            "description": "读取 ComfyUI 安装目录内的文本文件（插件源码、yaml/json 配置、日志等），返回带行号内容。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "相对于 ComfyUI 安装根目录的文件路径"},
+                    "start_line": {"type": "integer", "description": "起始行号（从 1 开始，默认 1）"},
+                    "end_line": {"type": "integer", "description": "结束行号（单次最多读取 400 行）"},
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "edit_comfy_file",
+            "description": "精确替换 ComfyUI 安装目录内某个文本文件中的指定片段（修改前自动生成 .bak 备份）。修改前必须先用 read_comfy_file 核对精确文本。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "相对于 ComfyUI 安装根目录的文件路径"},
+                    "old_text": {"type": "string", "description": "文件中原样存在的待替换文本片段"},
+                    "new_text": {"type": "string", "description": "替换后的新文本"},
+                    "replace_all": {"type": "boolean", "description": "是否替换所有匹配项，默认 false"},
+                },
+                "required": ["path", "old_text", "new_text"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "write_comfy_file",
+            "description": "在 ComfyUI 安装目录内新建文件或覆盖写入配置文件/插件代码（覆盖已有文件前自动生成 .bak 备份）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "相对于 ComfyUI 安装根目录的文件路径"},
+                    "content": {"type": "string", "description": "完整的文件文本内容"},
+                    "overwrite": {"type": "boolean", "description": "目标文件已存在时是否允许覆盖，默认 false"},
+                },
+                "required": ["path", "content"],
+            },
+        },
+    },
 ]
 
 TOOL_LABELS = {
@@ -194,21 +294,139 @@ TOOL_LABELS = {
     "clear_canvas": "清空原生画布",
     "queue_prompt": "提交 ComfyUI 生图队列",
     "interrupt_execution": "中断当前 ComfyUI 任务",
+    "save_user_skill": "保存用户自定义技能",
+    "list_comfy_dir": "浏览 ComfyUI 目录",
+    "search_comfy_files": "搜索 ComfyUI 目录文件",
+    "read_comfy_file": "读取 ComfyUI 文件",
+    "edit_comfy_file": "修改 ComfyUI 插件/配置文件",
+    "write_comfy_file": "写入 ComfyUI 文件",
 }
 
-BACKEND_ONLY_TOOLS = {"list_comfy_models", "search_node_types", "get_node_info"}
+WORKSPACE_READ_TOOLS = {"list_comfy_dir", "search_comfy_files", "read_comfy_file"}
+WORKSPACE_WRITE_TOOLS = {"edit_comfy_file", "write_comfy_file"}
+BACKEND_ONLY_TOOLS = {
+    "list_comfy_models",
+    "search_node_types",
+    "get_node_info",
+    "save_user_skill",
+    *WORKSPACE_READ_TOOLS,
+    *WORKSPACE_WRITE_TOOLS,
+}
 
 
-def build_system_prompt(is_cli_mode=False, graph_snapshot=None):
+def get_active_tools(workspace_access="readwrite"):
+    mode = (workspace_access or "readwrite").strip().lower()
+    out = []
+    for t in COMFY_TOOLS:
+        name = t["function"]["name"]
+        if name in WORKSPACE_READ_TOOLS and mode not in ("readonly", "readwrite"):
+            continue
+        if name in WORKSPACE_WRITE_TOOLS and mode != "readwrite":
+            continue
+        out.append(t)
+    return out
+
+
+def format_attachments_text(attachments):
+    if not attachments or not isinstance(attachments, list):
+        return ""
+    lines = ["[用户附带的资源/文件]"]
+    for idx, att in enumerate(attachments, 1):
+        if not isinstance(att, dict):
+            continue
+        name = att.get("name") or att.get("comfyFilename") or f"file_{idx}"
+        kind = att.get("kind") or "file"
+        comfy_fn = att.get("comfyFilename") or ""
+        local_path = att.get("localPath") or ""
+        parts = [f"{idx}. 文件名: {name} (类型: {kind})"]
+        if comfy_fn:
+            parts.append(f"ComfyUI input 文件名: {comfy_fn}（可直接填入 LoadImage/LoadVideo/LoadAudio 等节点）")
+        if local_path:
+            parts.append(f"本机路径: {local_path}")
+        lines.append(" | ".join(parts))
+        preview = att.get("textPreview") or ""
+        if preview:
+            clipped = preview[:12000]
+            lines.append(f"--- 文件内容预览 ({name}) ---\n{clipped}\n--- 结束 ---")
+    return "\n".join(lines) if len(lines) > 1 else ""
+
+
+def _encode_image_attachment(att):
+    local_path = att.get("localPath") or ""
+    if not local_path or not os.path.isfile(local_path):
+        return None, None
+    try:
+        if os.path.getsize(local_path) > 8 * 1024 * 1024:
+            return None, None
+        with open(local_path, "rb") as f:
+            b64 = base64.b64encode(f.read()).decode("ascii")
+        mime = att.get("mimeType") or "image/png"
+        if not mime.startswith("image/"):
+            mime = "image/png"
+        return mime, b64
+    except Exception:
+        return None, None
+
+
+def build_multimodal_user_content(text, attachments, provider="openai"):
+    att_text = format_attachments_text(attachments)
+    combined = f"{text}\n\n{att_text}".strip() if att_text else text
+    img_atts = [a for a in (attachments or []) if isinstance(a, dict) and a.get("kind") == "image"]
+    if not img_atts:
+        return combined
+    blocks = [{"type": "text", "text": combined}]
+    for att in img_atts[:4]:
+        mime, b64 = _encode_image_attachment(att)
+        if not b64:
+            continue
+        if provider == "anthropic":
+            blocks.append({"type": "image", "source": {"type": "base64", "media_type": mime, "data": b64}})
+        else:
+            blocks.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
+    return blocks if len(blocks) > 1 else combined
+
+
+def build_system_prompt(is_cli_mode=False, graph_snapshot=None, skills_store=None, active_skills=None, workspace_access="readwrite"):
+    mode = (workspace_access or "readwrite").strip().lower()
+    active_tools = get_active_tools(mode)
     lines = [
         "你是 ComfyUI 原生工作流 AI 助手，直接运行在用户本地 ComfyUI 画布右侧。",
         "你可以直接查看、搭建、修改、连接和运行用户当前原生 ComfyUI 画布中的任意节点（含所有已安装的自定义插件节点）。",
         "工作原则：",
         "1. 搭建或修改工作流前，先调用 list_comfy_models 确认本地真实存在的模型文件名，不确定自定义节点端口时调用 search_node_types / get_node_info。",
         "2. 优先直接修改现有画布节点（update_node / add_node / connect_nodes），让用户肉眼在原生画布上看到实时变化。",
-        "3. 当用户明确要求生成、出图或运行时，调用 queue_prompt 提交执行。",
-        "4. 使用简洁清晰的简体中文回复，说明对画布做了哪些改动与关键参数（提到节点时使用 #ID 方便用户点击直达画布节点）。",
+        "3. 当用户上传或从资源面板拖入图片/媒体时，优先使用附带信息里的 ComfyUI input 文件名（comfyFilename）配置 LoadImage / LoadVideo / LoadAudio 等节点；附带工作流 JSON 时可直接解析并在画布中复现或修改。",
+        "4. 当用户明确要求生成、出图或运行时，调用 queue_prompt 提交执行。",
+        "5. 当用户要求创建或保存技能（命令）时，结合用户需求设计好名称、/命令、触发摘要与详细指令，并调用 save_user_skill 工具直接保存。",
+        "6. 使用简洁清晰的简体中文回复，说明对画布做了哪些改动与关键参数（提到节点时使用 #ID 方便用户点击直达画布节点）。",
     ]
+
+    if mode == "readwrite":
+        lines.append(
+            "7. 【ComfyUI 安装目录读写权限已开启】你可以通过 list_comfy_dir / search_comfy_files / read_comfy_file / edit_comfy_file / write_comfy_file 查看和修改 ComfyUI 安装目录内的插件代码与配置（如 custom_nodes/、extra_model_paths.yaml、user/）。修改任何文件前务必先用 read_comfy_file 读取确认，优先用 edit_comfy_file 精确局部修改；修改 .py 后端插件文件后提醒用户重启 ComfyUI 生效。"
+        )
+    elif mode == "readonly":
+        lines.append(
+            "7. 【ComfyUI 安装目录只读权限已开启】你可以通过 list_comfy_dir / search_comfy_files / read_comfy_file 浏览和读取 ComfyUI 安装目录内的源码、配置与日志（当前不可写入修改）。"
+        )
+
+    if active_skills:
+        lines.append("")
+        lines.append("【本轮已激活技能（务必严格遵循以下专项指令）】")
+        for sk in active_skills:
+            lines.append(f"### 技能 {sk.get('command') or sk.get('name')}")
+            if sk.get("summary"):
+                lines.append(f"适用场景：{sk['summary']}")
+            if sk.get("instructions"):
+                lines.append(sk["instructions"])
+
+    if skills_store is not None:
+        all_sk = skills_store.all_skills()
+        if all_sk:
+            lines.append("")
+            lines.append("【可用技能目录（当用户请求符合某项技能条件时自动遵循）】")
+            for sk in all_sk:
+                lines.append(f"- {sk.get('command')}: {sk.get('summary')}")
 
     if graph_snapshot:
         try:
@@ -226,14 +444,14 @@ def build_system_prompt(is_cli_mode=False, graph_snapshot=None):
                 "",
                 "【本地订阅 CLI 工具调用协议（务必严格遵守）】",
                 "1. 严禁调用你自身 CLI 内置的任何系统/终端/文件工具（例如 run_command、read_file、write_file、list_dir、manage_task 等）！",
-                "2. 所有查模型、查节点、改画布、连线、提交生图等操作，必须且只能通过下面定义的 <tool_call> 文本标签交给 ComfyUI 插件执行。",
+                "2. 所有查模型、查节点、改画布、连线、提交生图、保存技能、读写 ComfyUI 目录文件等操作，必须且只能通过下面定义的 <tool_call> 文本标签交给 ComfyUI 插件执行。",
                 "3. 需要调用工具时，直接输出 1~4 个如下格式的标签块（不要放进 markdown 代码块内），输出后立刻结束本轮等待 <tool_result>：",
                 '<tool_call>{"name": "工具名", "arguments": {参数对象}}</tool_call>',
                 "4. 所有操作完成后，直接输出面向用户的最终简体中文回复（不要包含 <tool_call>）。",
                 "可用工具清单：",
             ]
         )
-        for t in COMFY_TOOLS:
+        for t in active_tools:
             fn = t["function"]
             props = fn.get("parameters", {}).get("properties", {})
             lines.append(f"- {fn['name']}: {fn['description']} 参数: {json.dumps(props, ensure_ascii=False)}")
@@ -493,12 +711,61 @@ def detect_local_clis():
     return {"platform": os.name, "clis": clis}
 
 
-def execute_backend_comfy_tool(name, args):
+def _get_comfy_root():
+    try:
+        import folder_paths
+        bp = getattr(folder_paths, "base_path", None)
+        if bp and os.path.isdir(bp):
+            return os.path.realpath(bp)
+    except Exception:
+        pass
+    plugin_dir = os.path.dirname(os.path.abspath(__file__))
+    return os.path.realpath(os.path.abspath(os.path.join(plugin_dir, "..", "..")))
+
+
+def _is_secret_path(rel_path):
+    norm = rel_path.replace("\\", "/").strip("/").lower()
+    base = os.path.basename(norm)
+    if base.startswith(".env") or base.endswith((".key", ".pem", ".pfx", ".p12")):
+        return True
+    if norm.endswith("comfyui_ai_chat/data/config.json"):
+        return True
+    if "/.git/" in f"/{norm}/" or norm == ".git":
+        return True
+    return False
+
+
+def _resolve_comfy_path(rel_path=""):
+    root = _get_comfy_root()
+    raw = str(rel_path or "").strip()
+    if not raw or raw in (".", "/", "\\"):
+        return root, ""
+    if os.path.isabs(raw):
+        target = os.path.realpath(raw)
+    else:
+        target = os.path.realpath(os.path.join(root, raw))
+    try:
+        if os.path.commonpath([root, target]) != root:
+            raise ValueError("路径超出 ComfyUI 安装目录范围，已拒绝访问")
+    except ValueError:
+        raise ValueError("路径超出 ComfyUI 安装目录范围，已拒绝访问")
+    rel = os.path.relpath(target, root).replace("\\", "/")
+    if rel == ".":
+        rel = ""
+    if rel and _is_secret_path(rel):
+        raise ValueError(f"出于安全保护，禁止访问敏感文件或密钥路径: {rel}")
+    return target, rel
+
+
+def execute_backend_comfy_tool(name, args, workspace_access="readwrite"):
     try:
         import folder_paths
         import nodes as comfy_nodes
     except Exception as e:
-        return {"ok": False, "error": f"无法访问 ComfyUI 内部模块: {e}"}
+        if name in ("list_comfy_models", "search_node_types", "get_node_info"):
+            return {"ok": False, "error": f"无法访问 ComfyUI 内部模块: {e}"}
+        folder_paths = None
+        comfy_nodes = None
 
     if name == "list_comfy_models":
         cat = (args.get("category") or "").strip()
@@ -565,6 +832,176 @@ def execute_backend_comfy_tool(name, args):
             }
         except Exception as e:
             return {"ok": False, "error": f"读取节点定义失败: {e}"}
+
+    if name in ("list_comfy_dir", "search_comfy_files", "read_comfy_file"):
+        if workspace_access not in ("readonly", "readwrite"):
+            return {"ok": False, "error": "当前设置已关闭 ComfyUI 安装目录访问，请在设置中开启只读或读写模式"}
+
+    if name in ("edit_comfy_file", "write_comfy_file"):
+        if workspace_access != "readwrite":
+            return {"ok": False, "error": "当前为只读或关闭模式，禁止修改文件；如需修改插件文件或配置，请在设置中切换为「读写模式」"}
+
+    if name == "list_comfy_dir":
+        try:
+            target, rel = _resolve_comfy_path(args.get("path") or "")
+            if not os.path.isdir(target):
+                return {"ok": False, "error": f"目录不存在: {rel or '.'}"}
+            pattern = (args.get("pattern") or "").strip()
+            limit = min(200, max(1, int(args.get("max_entries") or 100)))
+            entries = []
+            for entry in sorted(os.scandir(target), key=lambda x: (not x.is_dir(), x.name.lower())):
+                if entry.name in (".git", "__pycache__"):
+                    continue
+                if pattern and not fnmatch.fnmatch(entry.name.lower(), pattern.lower()):
+                    continue
+                child_rel = f"{rel}/{entry.name}" if rel else entry.name
+                if _is_secret_path(child_rel):
+                    continue
+                item = {"name": entry.name, "path": child_rel, "type": "dir" if entry.is_dir() else "file"}
+                if entry.is_file():
+                    try:
+                        item["size"] = entry.stat().st_size
+                    except Exception:
+                        pass
+                entries.append(item)
+                if len(entries) >= limit:
+                    break
+            return {"ok": True, "root": _get_comfy_root(), "path": rel or ".", "count": len(entries), "entries": entries}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    if name == "search_comfy_files":
+        try:
+            query = str(args.get("query") or "").strip()
+            if not query:
+                return {"ok": False, "error": "缺少搜索关键词 query"}
+            target, rel = _resolve_comfy_path(args.get("path") or "")
+            if not os.path.exists(target):
+                return {"ok": False, "error": f"路径不存在: {rel or '.'}"}
+            file_pat = (args.get("file_pattern") or "").strip()
+            max_hits = min(60, max(1, int(args.get("max_results") or 30)))
+            q_lower = query.lower()
+            skip_dirs = {".git", "__pycache__", "node_modules", ".venv", "venv", "models", "output", "temp"}
+            hits = []
+            root = _get_comfy_root()
+
+            def _scan_file(fpath):
+                frel = os.path.relpath(fpath, root).replace("\\", "/")
+                if _is_secret_path(frel):
+                    return
+                if file_pat and not fnmatch.fnmatch(os.path.basename(fpath).lower(), file_pat.lower()):
+                    return
+                try:
+                    if os.path.getsize(fpath) > 1024 * 1024:
+                        return
+                    with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+                        for lineno, line in enumerate(f, 1):
+                            if q_lower in line.lower():
+                                hits.append({"path": frel, "line": lineno, "text": line.strip()[:220]})
+                                if len(hits) >= max_hits:
+                                    return
+                except Exception:
+                    return
+
+            if os.path.isfile(target):
+                _scan_file(target)
+            else:
+                for dirpath, dirnames, filenames in os.walk(target):
+                    dirnames[:] = [d for d in dirnames if d not in skip_dirs]
+                    for fn in filenames:
+                        _scan_file(os.path.join(dirpath, fn))
+                        if len(hits) >= max_hits:
+                            break
+                    if len(hits) >= max_hits:
+                        break
+            return {"ok": True, "path": rel or ".", "query": query, "count": len(hits), "matches": hits}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    if name == "read_comfy_file":
+        try:
+            target, rel = _resolve_comfy_path(args.get("path") or "")
+            if not rel or not os.path.isfile(target):
+                return {"ok": False, "error": f"文件不存在: {rel}"}
+            if os.path.getsize(target) > 2 * 1024 * 1024:
+                return {"ok": False, "error": "文件超过 2MB，无法直接整文件读取"}
+            with open(target, "r", encoding="utf-8", errors="replace") as f:
+                all_lines = f.readlines()
+            total = len(all_lines)
+            start = max(1, int(args.get("start_line") or 1))
+            end = min(total, int(args.get("end_line") or (start + 249)))
+            if end - start + 1 > 400:
+                end = start + 399
+            snippet = "".join(f"{i}: {all_lines[i - 1]}" for i in range(start, end + 1)) if total else ""
+            return {"ok": True, "path": rel, "total_lines": total, "start_line": start, "end_line": end, "content": snippet}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    if name == "edit_comfy_file":
+        try:
+            target, rel = _resolve_comfy_path(args.get("path") or "")
+            if not rel or not os.path.isfile(target):
+                return {"ok": False, "error": f"文件不存在: {rel}"}
+            old_text = args.get("old_text")
+            new_text = args.get("new_text")
+            if not isinstance(old_text, str) or not old_text:
+                return {"ok": False, "error": "old_text 不能为空"}
+            if not isinstance(new_text, str):
+                return {"ok": False, "error": "new_text 必须为字符串"}
+            with open(target, "r", encoding="utf-8", errors="replace") as f:
+                orig = f.read()
+            count = orig.count(old_text)
+            if count == 0:
+                return {"ok": False, "error": "未在文件中找到完全匹配的 old_text，请先用 read_comfy_file 核对精确文本"}
+            replace_all = bool(args.get("replace_all"))
+            if count > 1 and not replace_all:
+                return {"ok": False, "error": f"old_text 匹配到 {count} 处，请提供更长上下文或设置 replace_all=true"}
+            bak_path = target + ".bak"
+            with open(bak_path, "w", encoding="utf-8") as bf:
+                bf.write(orig)
+            updated = orig.replace(old_text, new_text) if replace_all else orig.replace(old_text, new_text, 1)
+            with open(target, "w", encoding="utf-8") as f:
+                f.write(updated)
+            return {
+                "ok": True,
+                "path": rel,
+                "replaced_count": count if replace_all else 1,
+                "backup": rel + ".bak",
+                "message": f"已修改 {rel}（已备份原文件至 {rel}.bak）",
+            }
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    if name == "write_comfy_file":
+        try:
+            target, rel = _resolve_comfy_path(args.get("path") or "")
+            if not rel:
+                return {"ok": False, "error": "请提供有效的文件相对路径 path"}
+            content = args.get("content")
+            if not isinstance(content, str):
+                return {"ok": False, "error": "content 必须为字符串"}
+            exists = os.path.isfile(target)
+            if exists and not bool(args.get("overwrite")):
+                return {"ok": False, "error": f"文件已存在: {rel}。如需覆盖请传 overwrite=true，或改用 edit_comfy_file 局部修改"}
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            backup_rel = ""
+            if exists:
+                with open(target, "r", encoding="utf-8", errors="replace") as rf:
+                    orig = rf.read()
+                with open(target + ".bak", "w", encoding="utf-8") as bf:
+                    bf.write(orig)
+                backup_rel = rel + ".bak"
+            with open(target, "w", encoding="utf-8") as f:
+                f.write(content)
+            return {
+                "ok": True,
+                "path": rel,
+                "bytes": len(content.encode("utf-8")),
+                "backup": backup_rel,
+                "message": f"已写入 {rel}" + (f"（已备份原文件至 {backup_rel}）" if backup_rel else ""),
+            }
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
 
     return {"ok": False, "error": f"未知后端工具: {name}"}
 
@@ -1150,8 +1587,9 @@ class AgyStreamSession:
 
 
 class ComfyAiChatEngine:
-    def __init__(self, config_store):
+    def __init__(self, config_store, skills_store=None):
         self.config_store = config_store
+        self.skills_store = skills_store
         self.agy_sessions = {}
         self.pending_tool_futures = {}
         self.active_tasks = {}
@@ -1429,6 +1867,24 @@ class ComfyAiChatEngine:
                 "nodeId": None,
                 "payload": result,
             })
+        elif name in ("edit_comfy_file", "write_comfy_file"):
+            rel_path = result.get("path") or args.get("path") or ""
+            turn_outputs.append({
+                "kind": "workflow",
+                "title": f"{'修改' if name == 'edit_comfy_file' else '写入'}文件: {rel_path}",
+                "subtitle": f"已备份 {result.get('backup')}" if result.get("backup") else "ComfyUI 目录文件",
+                "nodeId": None,
+                "payload": {"path": rel_path},
+            })
+
+    def _workspace_access(self):
+        try:
+            mode = (self.config_store.get().get("workspaceAccess") or "readwrite").strip().lower()
+            if mode in ("disabled", "readonly", "readwrite"):
+                return mode
+        except Exception:
+            pass
+        return "readwrite"
 
     async def _execute_tool(self, name, args, emit, turn_outputs):
         label = TOOL_LABELS.get(name, f"执行 {name}")
@@ -1436,8 +1892,15 @@ class ComfyAiChatEngine:
         await emit({"type": "ai_step_start", "tool": name, "label": label, "args": args, "targetNodeId": target_node_id})
 
         try:
-            if name in BACKEND_ONLY_TOOLS:
-                result = execute_backend_comfy_tool(name, args)
+            if name == "save_user_skill":
+                if self.skills_store is None:
+                    result = {"ok": False, "error": "技能存储模块未初始化"}
+                else:
+                    saved = self.skills_store.save_user_skill(args)
+                    result = {"ok": True, "skill": saved, "message": f"已保存技能 {saved['command']}"}
+                    await emit({"type": "skill_saved", "skill": saved})
+            elif name in BACKEND_ONLY_TOOLS:
+                result = execute_backend_comfy_tool(name, args, workspace_access=self._workspace_access())
             else:
                 call_id = f"tc_{uuid.uuid4().hex[:10]}"
                 loop = asyncio.get_running_loop()
@@ -1468,7 +1931,16 @@ class ComfyAiChatEngine:
             await emit({"type": "ai_step_end", "tool": name, "label": label, "ok": False, "error": str(e)})
             return {"ok": False, "error": str(e)}
 
-    async def run_chat(self, messages, session_id="default", graph_snapshot=None, overrides=None, emit=None):
+    async def run_chat(
+        self,
+        messages,
+        session_id="default",
+        graph_snapshot=None,
+        overrides=None,
+        attachments=None,
+        active_skills=None,
+        emit=None,
+    ):
         if emit is None:
             async def _noop(_):
                 pass
@@ -1477,6 +1949,17 @@ class ComfyAiChatEngine:
         key = str(session_id or "default")
         self.active_tasks[key] = asyncio.current_task()
         overrides = overrides or {}
+        attachments = attachments if isinstance(attachments, list) else []
+        last_user_text = ""
+        for m in reversed(messages or []):
+            if m.get("role") == "user":
+                last_user_text = str(m.get("content") or "")
+                break
+        resolved_skills = (
+            self.skills_store.resolve_skills(active_skills, last_user_text)
+            if self.skills_store is not None
+            else []
+        )
 
         try:
             cfg = self.config_store.get()
@@ -1506,6 +1989,8 @@ class ComfyAiChatEngine:
                         context_limit=context_limit,
                         messages=messages,
                         graph_snapshot=graph_snapshot,
+                        attachments=attachments,
+                        active_skills=resolved_skills,
                         max_steps=max_steps,
                         emit=emit,
                     )
@@ -1518,6 +2003,8 @@ class ComfyAiChatEngine:
                         messages=messages,
                         session_id=key,
                         graph_snapshot=graph_snapshot,
+                        attachments=attachments,
+                        active_skills=resolved_skills,
                         max_steps=max_steps,
                         emit=emit,
                     )
@@ -1528,6 +2015,8 @@ class ComfyAiChatEngine:
                     context_limit=context_limit,
                     messages=messages,
                     graph_snapshot=graph_snapshot,
+                    attachments=attachments,
+                    active_skills=resolved_skills,
                     max_steps=max_steps,
                     emit=emit,
                 )
@@ -1543,6 +2032,8 @@ class ComfyAiChatEngine:
                     context_limit=context_limit,
                     messages=messages,
                     graph_snapshot=graph_snapshot,
+                    attachments=attachments,
+                    active_skills=resolved_skills,
                     max_steps=max_steps,
                     emit=emit,
                 )
@@ -1556,6 +2047,8 @@ class ComfyAiChatEngine:
                 context_limit=context_limit,
                 messages=messages,
                 graph_snapshot=graph_snapshot,
+                attachments=attachments,
+                active_skills=resolved_skills,
                 max_steps=max_steps,
                 emit=emit,
             )
@@ -1564,7 +2057,7 @@ class ComfyAiChatEngine:
                 self.active_tasks.pop(key, None)
 
     async def _run_persistent_agy_loop(
-        self, sub_cfg, effort, proxy_url, context_limit, messages, session_id, graph_snapshot, max_steps, emit
+        self, sub_cfg, effort, proxy_url, context_limit, messages, session_id, graph_snapshot, attachments, active_skills, max_steps, emit
     ):
         key = str(session_id or "default")
         wanted_proto = (sub_cfg.get("protocol") or "acp").lower()
@@ -1637,11 +2130,27 @@ class ComfyAiChatEngine:
         turn_outputs = []
         prompt_chars_total = sum(len(str(m.get("content") or "")) for m in messages)
 
+        att_note = format_attachments_text(attachments)
+        skill_note = ""
+        if active_skills:
+            parts = ["[本轮激活技能指令]"]
+            for sk in active_skills:
+                parts.append(f"### {sk.get('command') or sk.get('name')}\n{sk.get('instructions') or ''}")
+            skill_note = "\n\n" + "\n\n".join(parts)
+
         is_reused = not need_fresh
         if need_fresh:
-            sys_prompt = build_system_prompt(is_cli_mode=True, graph_snapshot=graph_snapshot)
+            sys_prompt = build_system_prompt(
+                is_cli_mode=True,
+                graph_snapshot=graph_snapshot,
+                skills_store=self.skills_store,
+                active_skills=active_skills,
+                workspace_access=self._workspace_access(),
+            )
             hist = [f"[{'ASSISTANT' if m.get('role') == 'assistant' else 'USER'}]\n{m.get('content') or ''}" for m in messages]
             next_prompt = f"[SYSTEM]\n{sys_prompt}\n\n" + "\n\n".join(hist)
+            if att_note:
+                next_prompt += f"\n\n{att_note}"
         else:
             new_msgs = messages[sess.synced_message_count :]
             snap_note = ""
@@ -1653,6 +2162,8 @@ class ComfyAiChatEngine:
                     str(m.get("content") or "") if m.get("role") == "user" else f"[ASSISTANT]\n{m.get('content') or ''}"
                     for m in new_msgs
                 )
+                + (f"\n\n{att_note}" if att_note else "")
+                + skill_note
                 + snap_note
             )
 
@@ -1831,12 +2342,23 @@ class ComfyAiChatEngine:
             raise RuntimeError(f"本地 CLI ({cmd}) 退出码 {proc.returncode}: {''.join(stderr_chunks).strip()[:300]}")
         return full_thought, full_text
 
-    async def _run_single_cli_loop(self, sub_cfg, effort, proxy_url, context_limit, messages, graph_snapshot, max_steps, emit):
+    async def _run_single_cli_loop(self, sub_cfg, effort, proxy_url, context_limit, messages, graph_snapshot, attachments, active_skills, max_steps, emit):
         engine = sub_cfg.get("engine") or "codex"
-        sys_prompt = build_system_prompt(is_cli_mode=True, graph_snapshot=graph_snapshot)
+        sys_prompt = build_system_prompt(
+            is_cli_mode=True,
+            graph_snapshot=graph_snapshot,
+            skills_store=self.skills_store,
+            active_skills=active_skills,
+            workspace_access=self._workspace_access(),
+        )
         transcript = [f"[SYSTEM]\n{sys_prompt}"]
-        for m in messages:
-            transcript.append(f"[{'ASSISTANT' if m.get('role') == 'assistant' else 'USER'}]\n{m.get('content') or ''}")
+        for idx, m in enumerate(messages):
+            body = str(m.get("content") or "")
+            if idx == len(messages) - 1 and m.get("role") == "user" and attachments:
+                att_note = format_attachments_text(attachments)
+                if att_note:
+                    body = f"{body}\n\n{att_note}".strip()
+            transcript.append(f"[{'ASSISTANT' if m.get('role') == 'assistant' else 'USER'}]\n{body}")
 
         metrics = TurnMetricsTracker(
             context_limit=context_limit,
@@ -1877,7 +2399,7 @@ class ComfyAiChatEngine:
         return {"reply": fallback}
 
     async def _run_openai_loop(
-        self, base_url, api_key, model, temperature, effort, context_limit, messages, graph_snapshot, max_steps, emit
+        self, base_url, api_key, model, temperature, effort, context_limit, messages, graph_snapshot, attachments, active_skills, max_steps, emit
     ):
         clean_base = (base_url or "".join(["https", "://api.openai.com/v1"])).rstrip("/")
         url = f"{clean_base}/chat/completions"
@@ -1885,10 +2407,27 @@ class ComfyAiChatEngine:
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
 
-        convo = [{"role": "system", "content": build_system_prompt(is_cli_mode=False, graph_snapshot=graph_snapshot)}]
-        for m in messages:
+        ws_access = self._workspace_access()
+        active_tools = get_active_tools(ws_access)
+        convo = [
+            {
+                "role": "system",
+                "content": build_system_prompt(
+                    is_cli_mode=False,
+                    graph_snapshot=graph_snapshot,
+                    skills_store=self.skills_store,
+                    active_skills=active_skills,
+                    workspace_access=ws_access,
+                ),
+            }
+        ]
+        for idx, m in enumerate(messages):
             if m.get("role") in ("user", "assistant"):
-                convo.append({"role": m["role"], "content": str(m.get("content") or "")})
+                text = str(m.get("content") or "")
+                if idx == len(messages) - 1 and m.get("role") == "user" and attachments:
+                    convo.append({"role": "user", "content": build_multimodal_user_content(text, attachments, provider="openai")})
+                else:
+                    convo.append({"role": m["role"], "content": text})
 
         metrics = TurnMetricsTracker(
             context_limit=context_limit,
@@ -1906,7 +2445,7 @@ class ComfyAiChatEngine:
                 payload = {
                     "model": model or "gpt-4o",
                     "messages": convo,
-                    "tools": COMFY_TOOLS,
+                    "tools": active_tools,
                     "tool_choice": "auto",
                     "temperature": float(temperature if temperature is not None else 0.3),
                     "stream": True,
@@ -2011,7 +2550,7 @@ class ComfyAiChatEngine:
         await emit({"type": "ai_message", "content": fallback, "done": True})
         return {"reply": fallback}
 
-    async def _run_anthropic_loop(self, api_cfg, effort, context_limit, messages, graph_snapshot, max_steps, emit):
+    async def _run_anthropic_loop(self, api_cfg, effort, context_limit, messages, graph_snapshot, attachments, active_skills, max_steps, emit):
         clean_base = (api_cfg.get("baseUrl") or "".join(["https", "://api.anthropic.com"])).rstrip("/")
         url = f"{clean_base}/v1/messages"
         headers = {
@@ -2019,20 +2558,31 @@ class ComfyAiChatEngine:
             "x-api-key": api_cfg.get("apiKey") or "",
             "anthropic-version": "2023-06-01",
         }
+        ws_access = self._workspace_access()
+        active_tools = get_active_tools(ws_access)
         tools = [
             {
                 "name": t["function"]["name"],
                 "description": t["function"]["description"],
                 "input_schema": t["function"]["parameters"],
             }
-            for t in COMFY_TOOLS
+            for t in active_tools
         ]
-        sys_prompt = build_system_prompt(is_cli_mode=False, graph_snapshot=graph_snapshot)
-        convo = [
-            {"role": m["role"], "content": str(m.get("content") or "")}
-            for m in messages
-            if m.get("role") in ("user", "assistant")
-        ]
+        sys_prompt = build_system_prompt(
+            is_cli_mode=False,
+            graph_snapshot=graph_snapshot,
+            skills_store=self.skills_store,
+            active_skills=active_skills,
+            workspace_access=ws_access,
+        )
+        convo = []
+        for idx, m in enumerate(messages):
+            if m.get("role") in ("user", "assistant"):
+                text = str(m.get("content") or "")
+                if idx == len(messages) - 1 and m.get("role") == "user" and attachments:
+                    convo.append({"role": "user", "content": build_multimodal_user_content(text, attachments, provider="anthropic")})
+                else:
+                    convo.append({"role": m["role"], "content": text})
 
         metrics = TurnMetricsTracker(
             context_limit=context_limit,

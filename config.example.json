@@ -3,6 +3,7 @@
   "effort": "medium",
   "contextLimit": 200000,
   "proxyUrl": "",
+  "workspaceAccess": "readwrite",
   "promptMacros": [
     {
       "name": "hd",

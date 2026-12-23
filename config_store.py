@@ -17,6 +17,7 @@ DEFAULT_CONFIG = {
     "effort": "medium",
     "contextLimit": 200000,
     "proxyUrl": "",
+    "workspaceAccess": "readwrite",
     "promptMacros": DEFAULT_PROMPT_MACROS,
     "api": {
         "provider": "openai-compatible",
