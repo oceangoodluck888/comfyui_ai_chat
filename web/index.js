@@ -61,7 +61,8 @@ const state = {
   builtinSkills: [],
   skillsViewOpen: false,
   selectedSkillId: "builtin_comfy_director",
-  skillCreatorOpen: false
+  skillCreatorOpen: false,
+  queuedSteer: null
 };
 
 function escapeHtml(str) {
@@ -963,9 +964,12 @@ function updateComposerFooter() {
     dom.speedPill.style.display = "none";
   }
 
-  dom.sendBtn.classList.toggle("stop", state.isSending);
-  dom.sendBtn.innerHTML = state.isSending ? ICONS.stop : ICONS.send;
-  dom.sendBtn.title = state.isSending ? "停止生成" : "发送 (Enter)";
+  const hasDraft = Boolean(dom.input?.value.trim()) || state.pendingAttachments.length > 0;
+  const isSteerMode = state.isSending && hasDraft;
+  dom.sendBtn.classList.toggle("stop", state.isSending && !isSteerMode);
+  dom.sendBtn.classList.toggle("steer", isSteerMode);
+  dom.sendBtn.innerHTML = isSteerMode ? ICONS.send : state.isSending ? ICONS.stop : ICONS.send;
+  dom.sendBtn.title = isSteerMode ? "运行中直接引导 (Enter)" : state.isSending ? "停止生成" : "发送 (Enter)";
 }
 
 function renderSessionSelect() {
@@ -1043,6 +1047,7 @@ function renderMessages() {
             ${attsHtml}
             <div class="af-user-bubble">${highlightSkillsInText(m.content || "")}</div>
             <div class="af-msg-actions right">
+              ${m.steered ? '<span class="af-steer-badge">运行中引导</span>' : ""}
               <span class="af-msg-time">${formatTime(m.createdAt)}</span>
               <button class="af-act-btn" data-act="copy" data-id="${m.id}" title="复制">${ICONS.copy}</button>
               <button class="af-act-btn" data-act="quote" data-id="${m.id}" title="引用到输入框">${ICONS.quote}</button>
@@ -2193,6 +2198,57 @@ async function cancelActiveGeneration() {
 
 async function sendPrompt(overrideText = null, extraOpts = {}) {
   if (state.isSending) {
+    const steerText = (overrideText !== null ? overrideText : dom.input.value).trim();
+    const steerAtts = Array.isArray(extraOpts.attachments)
+      ? extraOpts.attachments
+      : [...state.pendingAttachments];
+    if (!steerText && !steerAtts.length) {
+      await cancelActiveGeneration();
+      return;
+    }
+    if (overrideText === null) dom.input.value = "";
+    dom.input.style.height = "auto";
+    syncInputBackdrop();
+    hideSkillTooltip();
+    if (!extraOpts.attachments) {
+      state.pendingAttachments = [];
+      renderAttachmentsBar();
+    }
+    updateComposerFooter();
+
+    const session = getActiveSession();
+    if (steerText && !steerAtts.length) {
+      try {
+        const r = await api.fetchApi(`${API_PREFIX}/chat/steer`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sessionId: session.id, text: steerText })
+        });
+        const data = await r.json();
+        if (data?.ok && data.mode === "injected") {
+          session.messages.push({
+            id: `u_${Date.now()}_steer`,
+            role: "user",
+            content: steerText,
+            attachments: [],
+            steered: true,
+            createdAt: new Date().toISOString(),
+            bookmarked: false
+          });
+          session.updatedAt = new Date().toISOString();
+          saveSessions();
+          renderAll();
+          dom.messages.scrollTop = dom.messages.scrollHeight;
+          showToast("已将引导注入当前任务，下一步立即生效");
+          return;
+        }
+      } catch {
+        // fall through to interrupt_and_continue
+      }
+    }
+
+    state.queuedSteer = { text: steerText, attachments: steerAtts };
+    showToast("正在按新引导切换方向…");
     await cancelActiveGeneration();
     return;
   }
@@ -2248,6 +2304,7 @@ async function sendPrompt(overrideText = null, extraOpts = {}) {
     role: "user",
     content: text,
     attachments: storedAttachments,
+    steered: Boolean(extraOpts.steered),
     createdAt: new Date().toISOString(),
     bookmarked: false
   };
@@ -2384,13 +2441,22 @@ async function sendPrompt(overrideText = null, extraOpts = {}) {
           asstMsg.outputs = Array.isArray(ev.outputs) ? ev.outputs : [];
           session.lastMetrics = ev.metrics;
           updateComposerFooter();
+        } else if (ev.type === "ai_steered" && ev.text) {
+          asstMsg.steps.push({
+            tool: "steer",
+            label: `已采纳运行中引导：${String(ev.text).slice(0, 48)}`,
+            running: false,
+            ok: true
+          });
+          renderMessages();
+          dom.messages.scrollTop = dom.messages.scrollHeight;
         } else if (ev.type === "ai_message") {
           if (ev.content) asstMsg.content = ev.content;
           if (ev.thinking && !asstMsg.thinking) asstMsg.thinking = ev.thinking;
         } else if (ev.type === "ai_error") {
           asstMsg.content = `**执行出错**：${ev.error || "未知错误"}`;
         } else if (ev.type === "ai_cancelled") {
-          if (!asstMsg.content) asstMsg.content = "*（已手动停止生成）*";
+          if (!asstMsg.content) asstMsg.content = state.queuedSteer ? "*（已按新引导切换方向）*" : "*（已手动停止生成）*";
         }
       }
     }
@@ -2398,7 +2464,7 @@ async function sendPrompt(overrideText = null, extraOpts = {}) {
     if (err?.name !== "AbortError") {
       asstMsg.content = `**连接失败**：${err?.message || String(err)}`;
     } else if (!asstMsg.content) {
-      asstMsg.content = "*（已手动停止生成）*";
+      asstMsg.content = state.queuedSteer ? "*（已按新引导切换方向）*" : "*（已手动停止生成）*";
     }
   } finally {
     clearInterval(timer);
@@ -2411,6 +2477,13 @@ async function sendPrompt(overrideText = null, extraOpts = {}) {
     saveSessions();
     renderAll();
     dom.messages.scrollTop = dom.messages.scrollHeight;
+    if (state.queuedSteer) {
+      const nextSteer = state.queuedSteer;
+      state.queuedSteer = null;
+      setTimeout(() => {
+        sendPrompt(nextSteer.text, { attachments: nextSteer.attachments, steered: true });
+      }, 30);
+    }
   }
 }
 
@@ -2676,6 +2749,7 @@ function bindEvents() {
     dom.input.style.height = Math.min(180, dom.input.scrollHeight) + "px";
     syncInputBackdrop();
     updateSuggestMenu();
+    if (state.isSending) updateComposerFooter();
   });
   dom.input.addEventListener("scroll", () => {
     if (dom.inputBackdrop) dom.inputBackdrop.scrollTop = dom.input.scrollTop;

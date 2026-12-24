@@ -268,6 +268,20 @@ def _register_routes():
         cancelled = await _ai_engine.cancel_turn(body.get("sessionId") or "default")
         return web.json_response({"ok": True, "cancelled": cancelled})
 
+    @routes.post("/comfyui_ai_chat/chat/steer")
+    async def steer_chat(request):
+        body = {}
+        try:
+            body = await request.json()
+        except Exception:
+            pass
+        session_id = str(body.get("sessionId") or "default")
+        text = str(body.get("text") or "").strip()
+        if not text:
+            return web.json_response({"ok": False, "error": "引导内容为空"}, status=400)
+        result = await _ai_engine.steer_turn(session_id, text)
+        return web.json_response(result)
+
     @routes.post("/comfyui_ai_chat/tool_result")
     async def tool_result(request):
         body = await request.json()

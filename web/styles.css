@@ -894,6 +894,28 @@ html.af-workspace-resizing .graph-canvas-container {
   border-color: rgba(248, 113, 113, 0.65);
   color: #fca5a5;
 }
+.af-send-btn.steer {
+  background: rgba(96, 165, 250, 0.24);
+  border-color: rgba(96, 165, 250, 0.62);
+  color: #93c5fd;
+  box-shadow: 0 0 0 2px rgba(96, 165, 250, 0.14);
+}
+.af-send-btn.steer:hover {
+  background: rgba(96, 165, 250, 0.36);
+  border-color: rgba(147, 197, 253, 0.85);
+  color: #fff;
+}
+.af-steer-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  line-height: 1.5;
+  color: #93c5fd;
+  background: rgba(96, 165, 250, 0.14);
+  border: 1px solid rgba(96, 165, 250, 0.32);
+}
 
 /* Settings Modal */
 #af-settings-backdrop {
