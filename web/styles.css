@@ -151,7 +151,7 @@ html.af-workspace-resizing .graph-canvas-container {
 }
 .af-session-select {
   max-width: 210px;
-  min-width: 110px;
+  min-width: 0;
   background: transparent;
   color: var(--t3-text);
   border: 1px solid transparent;
@@ -181,6 +181,7 @@ html.af-workspace-resizing .graph-canvas-container {
 }
 .af-pill-badge {
   display: inline-flex;
+  flex-shrink: 0;
   align-items: center;
   gap: 4px;
   padding: 3px 8px;
@@ -946,6 +947,33 @@ html.af-workspace-resizing .graph-canvas-container {
 .af-settings-modal h3 {
   margin: 0 0 12px;
   font-size: 15px;
+}
+#af-restart-dialog {
+  width: 370px;
+  margin: auto;
+  font-size: 13px;
+  line-height: 1.65;
+}
+#af-restart-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.62);
+}
+#af-restart-note {
+  color: #c1c1cb;
+}
+#af-restart-dialog[aria-busy] h3::before {
+  content: "";
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  margin-right: 9px;
+  border: 2px solid var(--t3-border-strong);
+  border-top-color: var(--t3-accent);
+  border-radius: 50%;
+  vertical-align: -2px;
+  animation: af-restart-spin 0.85s linear infinite;
+}
+@keyframes af-restart-spin {
+  to { transform: rotate(360deg); }
 }
 .af-field {
   margin-bottom: 10px;

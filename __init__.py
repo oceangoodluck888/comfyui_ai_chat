@@ -5,6 +5,7 @@ import os
 import re
 import time
 import urllib.parse
+import uuid
 from aiohttp import web
 from server import PromptServer
 
@@ -102,6 +103,21 @@ def _allocate_unique_path(directory, filename):
 
 def _register_routes():
     routes = PromptServer.instance.routes
+    instance_id = uuid.uuid4().hex
+
+    @routes.get("/comfyui_ai_chat/restart-status")
+    async def restart_status(request):
+        # Manager may register after this plugin. Prefer POST when both methods exist.
+        methods = {r.method for r in routes if isinstance(r, web.RouteDef) and r.path == "/manager/reboot"}
+        return web.json_response(
+            {
+                "instanceId": instance_id,
+                "rebootMethod": next((method for method in ("POST", "GET") if method in methods), None),
+                "queueRemaining": PromptServer.instance.prompt_queue.get_tasks_remaining(),
+                "chatBusy": bool(_ai_engine.active_tasks),
+            },
+            headers={"Cache-Control": "no-store"},
+        )
 
     @routes.get("/comfyui_ai_chat/config")
     async def get_config(request):

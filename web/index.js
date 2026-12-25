@@ -3,8 +3,10 @@ import { api } from "../../scripts/api.js";
 
 const API_PREFIX = "/comfyui_ai_chat";
 const STORAGE_KEY = "comfyui_ai_chat_sessions_v1";
+const RESTART_KEY = "comfyui_ai_chat_restart_v1";
 
 const ICONS = {
+  restart: '<svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2 6.4"/><path d="M20 5v6h-6"/></svg>',
   copy: '<svg viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
   check: '<svg viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg>',
   quote: '<svg viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>',
@@ -34,7 +36,8 @@ const SLASH_COMMANDS = [
   { cmd: "/txt2img", desc: "在原生画布搭建标准文生图工作流", prompt: "先检查我本地真实存在的 Checkpoint 模型，然后在当前画布搭建一套标准文生图工作流" },
   { cmd: "/explain", desc: "分析当前画布工作流与可优化点", prompt: "读取并分析当前 ComfyUI 画布上的工作流结构和关键参数，告诉我有没有可以优化的地方" },
   { cmd: "/run", desc: "直接提交当前画布工作流开始生图", prompt: "帮我直接提交当前画布工作流到 ComfyUI 队列开始出图" },
-  { cmd: "/compact", desc: "压缩当前会话上下文，释放窗口占用", action: "compact" }
+  { cmd: "/compact", desc: "压缩当前会话上下文，释放窗口占用", action: "compact" },
+  { cmd: "/restart", desc: "重启 ComfyUI，服务恢复后自动刷新页面", action: "restart" }
 ];
 
 const state = {
@@ -518,7 +521,7 @@ function loadSessions() {
   state.activeSessionId = first.id;
 }
 
-function flushSessionsToServer(keepalive = false) {
+async function flushSessionsToServer(keepalive = false) {
   if (_saveServerTimer) {
     clearTimeout(_saveServerTimer);
     _saveServerTimer = null;
@@ -528,14 +531,16 @@ function flushSessionsToServer(keepalive = false) {
     activeSessionId: state.activeSessionId
   };
   try {
-    fetch(`${API_PREFIX}/sessions`, {
+    const response = await api.fetchApi(`${API_PREFIX}/sessions`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(10000),
       keepalive: Boolean(keepalive)
-    }).catch(() => {});
+    });
+    return response.ok;
   } catch {
-    // ignore
+    return false;
   }
 }
 
@@ -582,10 +587,7 @@ function saveSessions(immediate = false) {
   } catch {
     // ignore
   }
-  if (immediate) {
-    flushSessionsToServer(false);
-    return;
-  }
+  if (immediate) return flushSessionsToServer();
   if (_saveServerTimer) clearTimeout(_saveServerTimer);
   _saveServerTimer = setTimeout(() => {
     _saveServerTimer = null;
@@ -651,10 +653,19 @@ function buildUI() {
         <button id="af-find-btn" class="af-icon-btn" title="会话内查找 (Ctrl+F)">${ICONS.search}</button>
         <button id="af-new-session" class="af-icon-btn" title="新建对话">${ICONS.plus}</button>
         <button id="af-delete-session" class="af-icon-btn" title="删除当前对话">${ICONS.trash}</button>
+        <button id="af-restart-btn" class="af-icon-btn" title="重启 ComfyUI 并刷新页面 (/restart)" aria-label="重启 ComfyUI 并刷新页面">${ICONS.restart}</button>
         <button id="af-open-settings" class="af-icon-btn" title="设置">${ICONS.settings}</button>
         <button id="af-close-drawer" class="af-icon-btn" title="收起侧边栏">${ICONS.close}</button>
       </div>
     </header>
+    <dialog id="af-restart-dialog" class="af-settings-modal" aria-labelledby="af-restart-title" aria-describedby="af-restart-note">
+      <h3 id="af-restart-title"></h3>
+      <div id="af-restart-note" role="status"></div>
+      <div class="af-settings-footer">
+        <button type="button" class="af-btn-secondary" id="af-restart-cancel" autofocus>取消</button>
+        <button type="button" class="af-btn-primary" id="af-restart-confirm">重启并刷新</button>
+      </div>
+    </dialog>
     <div id="af-find-bar" class="af-find-bar">
       <input id="af-find-input" type="text" placeholder="在当前对话中查找..." />
       <span id="af-find-count" class="af-find-count"></span>
@@ -839,6 +850,8 @@ function buildUI() {
     findBtn: drawer.querySelector("#af-find-btn"),
     newSession: drawer.querySelector("#af-new-session"),
     deleteSession: drawer.querySelector("#af-delete-session"),
+    restartBtn: drawer.querySelector("#af-restart-btn"),
+    restartDialog: drawer.querySelector("#af-restart-dialog"),
     openSettings: drawer.querySelector("#af-open-settings"),
     closeDrawer: drawer.querySelector("#af-close-drawer"),
     findBar: drawer.querySelector("#af-find-bar"),
@@ -2133,7 +2146,9 @@ function applySuggestItem(idx) {
   state.suggestItems = [];
   dom.input.focus();
   if (item.isCmd && item.cmdObj) {
-    if (item.cmdObj.action === "compact") {
+    if (item.cmdObj.action === "restart" && isRestartCommand(dom.input.value)) {
+      openRestartDialog();
+    } else if (item.cmdObj.action === "compact") {
       dom.input.value = "";
       runCompactSession();
     } else if (item.cmdObj.prompt) {
@@ -2146,6 +2161,131 @@ function applySuggestItem(idx) {
 // =========================
 // 5. Chat Streaming & Actions
 // =========================
+function isRestartCommand(text) {
+  return /^(?:\/restart|(?:请|请帮我|帮我)?重启\s*ComfyUI(?:\s*并?刷新(?:页面|网页)?)?[。！!]?)$/i.test(text.trim());
+}
+
+async function getRestartStatus() {
+  const response = await api.fetchApi(`${API_PREFIX}/restart-status`, {
+    cache: "no-store", signal: AbortSignal.timeout(5000), skipStatusRetry: true
+  });
+  if (response.status === 404) throw new Error("请先从启动器重启一次 ComfyUI，加载新版聊天插件。");
+  if (!response.ok) throw new Error(`无法检查 ComfyUI 状态（HTTP ${response.status}）。`);
+  const status = await response.json().catch(() => null);
+  if (typeof status?.instanceId !== "string" || !status.instanceId) {
+    throw new Error("未能确认 ComfyUI 实例，请检查服务状态。");
+  }
+  return status;
+}
+
+async function restartComfyUI(signal, note, cancel) {
+  const before = await getRestartStatus();
+  if (signal.aborted) return;
+  if (before.chatBusy) throw new Error("还有对话正在生成，请等待完成或先停止生成。");
+  if (before.queueRemaining) throw new Error(`ComfyUI 队列还有 ${before.queueRemaining} 个任务，请等待任务完成后再重启。`);
+  const desktop = typeof window.electronAPI?.restartApp === "function";
+  if (!desktop && !before.rebootMethod) throw new Error("未检测到重启接口，请启用 ComfyUI-Manager 或使用启动器重启。");
+
+  if (!(await saveSessions(true))) throw new Error("未能保存对话，请检查连接后重试。");
+  if (signal.aborted) return;
+  try {
+    sessionStorage.setItem(RESTART_KEY, JSON.stringify({
+      sessionId: state.activeSessionId,
+      draft: isRestartCommand(dom.input.value) ? "" : dom.input.value,
+      attachments: state.pendingAttachments
+    }));
+  } catch {
+    throw new Error("无法暂存对话草稿，请检查浏览器存储空间。");
+  }
+  signal.onabort = () => sessionStorage.removeItem(RESTART_KEY);
+  cancel.textContent = "停止等待";
+  note.textContent = "服务恢复后将自动刷新本页。停止等待不会撤销重启。";
+  if (desktop) {
+    await window.electronAPI.restartApp();
+  } else {
+    // Manager can replace the server process before returning an HTTP response.
+    const response = await api.fetchApi("/manager/reboot", {
+      method: before.rebootMethod, cache: "no-store", signal: AbortSignal.timeout(8000), skipStatusRetry: true
+    }).catch(() => null);
+    if (response?.status === 403) throw new Error("ComfyUI-Manager 拒绝了重启请求，请联系管理员或使用启动器重启。");
+    if (response && !response.ok && ![502, 503, 504].includes(response.status)) {
+      throw new Error(`重启请求失败（HTTP ${response.status}），请检查 ComfyUI-Manager。`);
+    }
+  }
+
+  const deadline = Date.now() + 180000;
+  while (!signal.aborted && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    if (signal.aborted) return;
+    const status = await getRestartStatus().catch(() => null);
+    if (status && status.instanceId !== before.instanceId && !signal.aborted) {
+      note.textContent = "ComfyUI 已恢复，正在刷新…";
+      window.location.reload();
+      return;
+    }
+  }
+  if (!signal.aborted) throw new Error("等待服务恢复超时。请检查 ComfyUI 启动日志，服务就绪后手动刷新页面。");
+}
+
+function openRestartDialog() {
+  const dialog = dom.restartDialog;
+  if (dialog.open) return;
+  if (state.isSending || state.uploadingCount) {
+    showToast("请等待对话生成和文件上传结束后再重启。");
+    return;
+  }
+  const title = dialog.querySelector("#af-restart-title");
+  const note = dialog.querySelector("#af-restart-note");
+  const cancel = dialog.querySelector("#af-restart-cancel");
+  const confirm = dialog.querySelector("#af-restart-confirm");
+  const controller = new AbortController();
+  title.textContent = "重启 ComfyUI？";
+  note.textContent = "请先保存工作流。重启会暂时断开所有连接，服务恢复后将自动刷新本页。";
+  cancel.textContent = "取消";
+  confirm.hidden = false;
+  dialog.removeAttribute("aria-busy");
+  dialog.oncancel = () => controller.abort();
+  cancel.onclick = () => {
+    controller.abort();
+    dialog.close();
+  };
+  confirm.onclick = async () => {
+    if (confirm.hidden) return;
+    confirm.hidden = true;
+    dialog.setAttribute("aria-busy", "true");
+    title.textContent = "正在重启 ComfyUI";
+    note.textContent = "正在检查任务队列并保存对话…";
+    try {
+      await restartComfyUI(controller.signal, note, cancel);
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      controller.abort();
+      dialog.removeAttribute("aria-busy");
+      title.textContent = "未能完成重启";
+      note.textContent = err.name === "TimeoutError" || err instanceof TypeError
+        ? "无法连接 ComfyUI，请检查启动器中的服务状态。" : err.message;
+      cancel.textContent = "关闭";
+    }
+  };
+  dialog.showModal();
+}
+
+function restoreRestartDraft() {
+  let saved;
+  try {
+    saved = JSON.parse(sessionStorage.getItem(RESTART_KEY));
+    sessionStorage.removeItem(RESTART_KEY);
+  } catch {
+    return;
+  }
+  if (!saved) return;
+  if (state.sessions.some((s) => s.id === saved.sessionId)) state.activeSessionId = saved.sessionId;
+  state.pendingAttachments = Array.isArray(saved.attachments) ? saved.attachments : [];
+  dom.input.value = saved.draft || "";
+  syncInputBackdrop();
+  toggleDrawer(true);
+}
+
 async function runCompactSession() {
   const session = getActiveSession();
   if (state.isSending || session.messages.length < 4) return;
@@ -2197,6 +2337,11 @@ async function cancelActiveGeneration() {
 }
 
 async function sendPrompt(overrideText = null, extraOpts = {}) {
+  if (dom.restartDialog.open) return;
+  if (overrideText === null && isRestartCommand(dom.input.value)) {
+    openRestartDialog();
+    return;
+  }
   if (state.isSending) {
     const steerText = (overrideText !== null ? overrideText : dom.input.value).trim();
     const steerAtts = Array.isArray(extraOpts.attachments)
@@ -2672,6 +2817,7 @@ function bindEvents() {
   });
 
   window.addEventListener("keydown", (e) => {
+    if (dom.restartDialog.open) return;
     if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "a") {
       e.preventDefault();
       toggleDrawer();
@@ -2684,6 +2830,7 @@ function bindEvents() {
   });
 
   dom.closeDrawer.onclick = () => toggleDrawer(false);
+  dom.restartBtn.onclick = openRestartDialog;
   dom.openSettings.onclick = () => openSettingsModal();
   dom.sessionSelect.onchange = () => {
     state.activeSessionId = dom.sessionSelect.value;
@@ -2788,6 +2935,7 @@ function bindEvents() {
     if (tok && !tok.contains(e.relatedTarget)) hideSkillTooltip();
   });
   dom.input.addEventListener("keydown", (e) => {
+    if (e.isComposing) return;
     if (dom.suggestMenu.classList.contains("open") && state.suggestItems.length) {
       if (e.key === "ArrowDown") {
         e.preventDefault();
@@ -3292,5 +3440,6 @@ app.registerExtension({
     }
     await Promise.all([fetchConfig(), fetchSkills(), syncSessionsFromServer()]);
     renderAll();
+    restoreRestartDraft();
   }
 });
