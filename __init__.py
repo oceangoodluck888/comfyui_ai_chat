@@ -16,7 +16,7 @@ except Exception:
 
 from .config_store import ConfigStore
 from .skills_store import SkillsStore
-from .ai_engine import ComfyAiChatEngine, detect_local_clis, detect_local_downloaders
+from .ai_engine import ComfyAiChatEngine, detect_local_clis, detect_local_downloaders, translate_to_zh
 
 NODE_CLASS_MAPPINGS = {}
 NODE_DISPLAY_NAME_MAPPINGS = {}
@@ -318,6 +318,24 @@ def _register_routes():
             return web.json_response({"ok": False, "error": "引导内容为空"}, status=400)
         result = await _ai_engine.steer_turn(session_id, text)
         return web.json_response(result)
+
+    @routes.post("/comfyui_ai_chat/translate")
+    async def translate_text(request):
+        body = {}
+        try:
+            body = await request.json()
+        except Exception:
+            pass
+        text = str(body.get("text") or "").strip()
+        if not text:
+            return web.json_response({"ok": False, "error": "待翻译内容为空"}, status=400)
+        cfg = _config_store.get()
+        res = await translate_to_zh(
+            text,
+            proxy_url=(cfg.get("proxyUrl") or "").strip(),
+            api_cfg=cfg.get("api") if cfg.get("aiMode") == "api" else None,
+        )
+        return web.json_response(res)
 
     @routes.post("/comfyui_ai_chat/tool_result")
     async def tool_result(request):

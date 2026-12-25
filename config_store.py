@@ -17,6 +17,7 @@ DEFAULT_CONFIG = {
     "effort": "medium",
     "contextLimit": 200000,
     "maxToolSteps": 24,
+    "autoTranslateThought": True,
     "proxyUrl": "",
     "workspaceAccess": "readwrite",
     "modelSources": {

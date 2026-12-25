@@ -28,6 +28,7 @@ const ICONS = {
   workflow: '<svg viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M8.5 6h7M7.5 8l3.5 7.5M16.5 8L13 15.5"/></svg>',
   paperclip: '<svg viewBox="0 0 24 24"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>',
   sliders: '<svg viewBox="0 0 24 24"><line x1="4" y1="7" x2="20" y2="7"/><circle cx="9" cy="7" r="2"/><line x1="4" y1="17" x2="20" y2="17"/><circle cx="15" cy="17" r="2"/></svg>',
+  camera: '<svg viewBox="0 0 24 24"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>',
   sparkle: '<svg viewBox="0 0 24 24"><path d="M12 3l2.2 6.2L20 12l-5.8 2.8L12 21l-2.2-6.2L4 12l5.8-2.8L12 3z"/></svg>'
 };
 
@@ -196,19 +197,24 @@ function renderMarkdown(raw, highlightQuery = "") {
 // 1. Native ComfyUI Graph Bridge
 // =========================
 function getLiveGraphSnapshot() {
-  const g = app.graph;
+  const g = app.canvas?.graph || app.graph;
   if (!g || !Array.isArray(g._nodes)) return { node_count: 0, nodes: [], links: [] };
+  const isSubgraph = Boolean(app.canvas?.graph && app.graph && app.canvas.graph !== app.graph);
+  const selectedObj = app.canvas?.selected_nodes || {};
+  const selectedIds = Object.values(selectedObj)
+    .map((n) => n?.id)
+    .filter((id) => id != null);
   const nodes = g._nodes.map((n) => {
     const widgets = {};
     if (Array.isArray(n.widgets)) {
       for (const w of n.widgets) {
         if (!w || !w.name) continue;
         let v = w.value;
-        if (typeof v === "string" && v.length > 160) v = v.slice(0, 160) + "...";
+        if (typeof v === "string" && v.length > 300) v = v.slice(0, 300) + "...";
         widgets[w.name] = v;
       }
     }
-    return {
+    const item = {
       id: n.id,
       type: n.type,
       title: n.title || n.type,
@@ -217,11 +223,76 @@ function getLiveGraphSnapshot() {
       inputs: (n.inputs || []).map((inp, idx) => ({ idx, name: inp.name, type: inp.type, linked: inp.link != null })),
       outputs: (n.outputs || []).map((out, idx) => ({ idx, name: out.name, type: out.type }))
     };
+    if (Array.isArray(n.imgs) && n.imgs.length > 0) {
+      item.preview_image_count = n.imgs.length;
+    }
+    return item;
   });
   const links = Object.values(g.links || {})
     .filter(Boolean)
     .map((l) => ({ from_node: l.origin_id, from_slot: l.origin_slot, to_node: l.target_id, to_slot: l.target_slot, type: l.type }));
-  return { node_count: nodes.length, nodes, links };
+  const snap = { node_count: nodes.length, nodes, links };
+  if (isSubgraph) {
+    snap.is_subgraph = true;
+    if (g.name || g.title) snap.graph_title = String(g.name || g.title);
+  }
+  if (selectedIds.length) snap.selected_node_ids = selectedIds;
+  return snap;
+}
+
+async function captureCanvasScreenshotFile() {
+  const srcCanvas =
+    app.canvas?.canvas ||
+    document.querySelector("canvas#graph-canvas, canvas.litegraph, .graph-canvas-container canvas");
+  if (!srcCanvas || !srcCanvas.width || !srcCanvas.height) {
+    throw new Error("未检测到可截取的 ComfyUI 画布");
+  }
+  try {
+    app.canvas?.draw?.(true, true);
+  } catch {
+    // ignore
+  }
+  const maxDim = 1920;
+  const scale = Math.min(1, maxDim / Math.max(srcCanvas.width, srcCanvas.height));
+  const outW = Math.max(1, Math.round(srcCanvas.width * scale));
+  const outH = Math.max(1, Math.round(srcCanvas.height * scale));
+  const outCanvas = document.createElement("canvas");
+  outCanvas.width = outW;
+  outCanvas.height = outH;
+  const ctx = outCanvas.getContext("2d");
+  if (!ctx) throw new Error("无法创建截图画布上下文");
+  ctx.fillStyle = "#111216";
+  ctx.fillRect(0, 0, outW, outH);
+  ctx.drawImage(srcCanvas, 0, 0, outW, outH);
+
+  const blob = await new Promise((resolve) => outCanvas.toBlob(resolve, "image/png"));
+  if (!blob) throw new Error("画布截图编码失败");
+  return new File([blob], `comfyui_canvas_${Date.now()}.png`, { type: "image/png" });
+}
+
+async function uploadCanvasScreenshotSilent() {
+  const file = await captureCanvasScreenshotFile();
+  const fd = new FormData();
+  fd.append("file", file, file.name);
+  const r = await api.fetchApi(`${API_PREFIX}/upload`, {
+    method: "POST",
+    body: fd
+  });
+  const data = await r.json();
+  if (!data?.ok || !data.attachment) {
+    throw new Error(data?.error || "画布截图上传失败");
+  }
+  return data.attachment;
+}
+
+async function attachCanvasScreenshot() {
+  try {
+    const file = await captureCanvasScreenshotFile();
+    await uploadLocalFile(file);
+    dom.input?.focus();
+  } catch (err) {
+    showToast(`截取画布失败: ${err?.message || err}`);
+  }
 }
 
 function focusNodeOnCanvas(nodeId) {
@@ -341,6 +412,16 @@ async function executeNativeGraphTool(name, args = {}) {
   if (!g) return { ok: false, error: "ComfyUI 原生画布尚未初始化" };
   try {
     if (name === "get_graph_summary") return { ok: true, ...getLiveGraphSnapshot() };
+    if (name === "capture_canvas_screenshot") {
+      const att = await uploadCanvasScreenshotSilent();
+      return {
+        ok: true,
+        attachment: att,
+        width: app.canvas?.canvas?.width || 0,
+        height: app.canvas?.canvas?.height || 0,
+        message: "已截取当前 ComfyUI 画布实时画面"
+      };
+    }
     if (name === "clear_canvas") {
       g.clear();
       g.setDirtyCanvas(true, true);
@@ -806,6 +887,7 @@ function buildUI() {
       <div class="af-field">
         <label>单轮最大操作步数（防死循环上限，默认 24，范围 4–100）</label>
         <input id="af-set-max-steps" type="number" min="4" max="100" value="24" />
+        <label class="af-check-row"><input id="af-set-auto-translate-thought" type="checkbox" checked /><span>自动将英文思考过程译为中文（可随时切回原文）</span></label>
       </div>
       <div class="af-field">
         <label>ComfyUI 安装目录访问权限（修改前自动生成 .bak 备份）</label>
@@ -1045,6 +1127,101 @@ function renderSessionSelect() {
   dom.bookmarkFilter.classList.toggle("active", state.bookmarksOnly);
 }
 
+function isMostlyEnglishText(text) {
+  const s = String(text || "").trim();
+  if (s.length < 24) return false;
+  const latin = (s.match(/[A-Za-z]/g) || []).length;
+  const cjk = (s.match(/[\u4e00-\u9fff]/g) || []).length;
+  return latin >= 20 && latin > cjk * 3;
+}
+
+function summarizeStepArgs(tool, args) {
+  if (!args || typeof args !== "object") return "";
+  const clip = (v, n = 42) => {
+    const str = String(v ?? "").replace(/\s+/g, " ").trim();
+    return str.length > n ? str.slice(0, n) + "…" : str;
+  };
+  if (tool === "list_comfy_dir") return clip(args.path || "/");
+  if (tool === "read_comfy_file") {
+    const rng = args.start_line || args.end_line ? ` (L${args.start_line || 1}-${args.end_line || ""})` : "";
+    return clip((args.path || "") + rng);
+  }
+  if (tool === "search_comfy_files") return clip(args.query || args.pattern || args.path || "");
+  if (tool === "edit_comfy_file" || tool === "write_comfy_file") return clip(args.path || "");
+  if (tool === "get_node_info") return clip(args.class_type || "");
+  if (tool === "search_node_types" || tool === "search_online_models" || tool === "search_online_nodes") return clip(args.query || "");
+  if (tool === "list_comfy_models") return clip(args.category || "全部模型");
+  if (tool === "add_node") return clip(args.title ? `${args.class_type} (${args.title})` : args.class_type || "");
+  if (tool === "update_node") {
+    const keys = args.widgets && typeof args.widgets === "object" ? Object.keys(args.widgets).slice(0, 3).join(", ") : "";
+    return clip(`#${args.node_id ?? ""}${keys ? " · " + keys : ""}`);
+  }
+  if (tool === "connect_nodes") return clip(`#${args.from_node ?? ""} → #${args.to_node ?? ""}${args.to_input ? "." + args.to_input : ""}`);
+  if (tool === "remove_node") return clip(`#${args.node_id ?? ""}`);
+  if (tool === "download_comfy_file") return clip(args.target_path || args.url || "");
+  if (tool === "install_comfy_node") return clip(args.folder_name || args.repo_url || "");
+  if (tool === "run_comfy_command") return clip(args.command || "");
+  if (tool === "manage_comfy_files") return clip(args.summary || `${(args.operations || []).length} 项文件操作`);
+  for (const v of Object.values(args)) {
+    if (typeof v === "string" && v.trim()) return clip(v);
+    if (typeof v === "number") return String(v);
+  }
+  return "";
+}
+
+function clipStepJson(val, maxLen = 4000) {
+  if (val == null) return "";
+  try {
+    let text = typeof val === "string" ? val : JSON.stringify(val, null, 2);
+    if (text.length > maxLen) text = text.slice(0, maxLen) + "\n…（已截断）";
+    return text;
+  } catch {
+    return String(val).slice(0, maxLen);
+  }
+}
+
+function formatStepResultPreview(res) {
+  if (res == null) return "";
+  if (typeof res === "string") return clipStepJson(res, 4000);
+  if (typeof res !== "object") return String(res);
+  const clone = { ...res };
+  if (clone.attachment && typeof clone.attachment === "object") {
+    clone.attachment = {
+      name: clone.attachment.name,
+      comfyFilename: clone.attachment.comfyFilename,
+      kind: clone.attachment.kind,
+      size: clone.attachment.size
+    };
+  }
+  return clipStepJson(clone, 4000);
+}
+
+async function translateMessageThought(msg, silent = false) {
+  if (!msg || !msg.thinking || msg.thinkingTranslating) return;
+  msg.thinkingTranslating = true;
+  renderMessages();
+  try {
+    const r = await api.fetchApi(`${API_PREFIX}/translate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: msg.thinking })
+    });
+    const data = await r.json();
+    if (data?.ok && data.translated) {
+      msg.thinkingZh = data.translated;
+      msg.showThinkingOrig = false;
+      saveSessions();
+    } else if (!silent) {
+      showToast(data?.error || "翻译失败，请稍后重试");
+    }
+  } catch (err) {
+    if (!silent) showToast(`翻译失败：${err?.message || err}`);
+  } finally {
+    msg.thinkingTranslating = false;
+    renderMessages();
+  }
+}
+
 function renderMessages() {
   const session = getActiveSession();
   let msgs = session.messages || [];
@@ -1122,11 +1299,59 @@ function renderMessages() {
         : `工作了 ${formatDurationSec(m.metrics?.elapsedMs || m.elapsedMs || 1000)}`;
 
       const stepsHtml = (m.steps || [])
-        .map((st) => {
+        .map((st, sIdx) => {
           const stClass = st.running ? "running" : st.ok ? "ok" : "err";
           const stText = st.running ? "执行中..." : st.ok ? "✓" : "✕";
-          const clickable = st.targetNodeId != null ? `clickable" data-focus-node="${st.targetNodeId}` : "";
-          return `<div class="af-step-row ${clickable}"><span>${escapeHtml(st.label || st.tool)}</span><span class="af-step-status ${stClass}">${stText}</span></div>`;
+          const summary = st.summary || summarizeStepArgs(st.tool, st.args);
+          const durTxt = !st.running && typeof st.elapsedMs === "number" && st.elapsedMs >= 50
+            ? `${(st.elapsedMs / 1000).toFixed(1)}s`
+            : "";
+          const hasArgs = st.args && typeof st.args === "object" && Object.keys(st.args).length > 0;
+          const hasResult = Boolean(st.resultPreview || st.error);
+          const expanded = Boolean(st.expanded);
+          const nodeJumpHtml =
+            st.targetNodeId != null
+              ? `<button type="button" class="af-step-node-chip" data-focus-node="${escapeHtml(st.targetNodeId)}" title="点击定位到画布节点 #${escapeHtml(st.targetNodeId)}">#${escapeHtml(st.targetNodeId)}</button>`
+              : "";
+          const detailHtml = expanded
+            ? `
+              <div class="af-step-detail">
+                ${
+                  hasArgs
+                    ? `<div class="af-step-detail-sec"><div class="af-step-detail-title">调用参数 (${escapeHtml(st.tool || "")})</div><pre class="af-step-detail-pre">${escapeHtml(clipStepJson(st.args, 2400))}</pre></div>`
+                    : ""
+                }
+                ${
+                  st.error
+                    ? `<div class="af-step-detail-sec"><div class="af-step-detail-title err">错误信息</div><pre class="af-step-detail-pre err">${escapeHtml(st.error)}</pre></div>`
+                    : hasResult
+                    ? `<div class="af-step-detail-sec"><div class="af-step-detail-title">返回结果</div><pre class="af-step-detail-pre">${escapeHtml(st.resultPreview)}</pre></div>`
+                    : st.running
+                    ? `<div class="af-step-detail-empty">正在执行中…</div>`
+                    : !hasArgs
+                    ? `<div class="af-step-detail-empty">（该步骤无额外详情，或为旧版本历史记录）</div>`
+                    : ""
+                }
+              </div>
+            `
+            : "";
+          return `
+            <div class="af-step-item ${expanded ? "expanded" : ""}">
+              <div class="af-step-row clickable" data-toggle-step-msg="${escapeHtml(m.id)}" data-toggle-step-idx="${sIdx}" title="点击展开/收起本步详情">
+                <span class="af-step-left">
+                  <span class="af-step-chevron">›</span>
+                  <span class="af-step-name">${escapeHtml(st.label || st.tool)}</span>
+                  ${summary ? `<span class="af-step-sub">${escapeHtml(summary)}</span>` : ""}
+                  ${nodeJumpHtml}
+                </span>
+                <span class="af-step-right">
+                  ${durTxt ? `<span class="af-step-dur">${durTxt}</span>` : ""}
+                  <span class="af-step-status ${stClass}">${stText}</span>
+                </span>
+              </div>
+              ${detailHtml}
+            </div>
+          `;
         })
         .join("");
 
@@ -1243,6 +1468,19 @@ function renderMessages() {
         })
         .join("");
 
+      const showThoughtBar = Boolean(m.thinking) && !m.streaming && (Boolean(m.thinkingZh) || isMostlyEnglishText(m.thinking));
+      const displayedThought = m.thinkingZh && !m.showThinkingOrig ? m.thinkingZh : m.thinking;
+      const thoughtBarHtml = showThoughtBar
+        ? `
+          <div class="af-thought-bar">
+            <span class="af-thought-bar-label">${m.thinkingZh && !m.showThinkingOrig ? "思考过程（中文译文）" : "思考过程（原文）"}</span>
+            <button type="button" class="af-thought-lang-btn" data-toggle-thought-lang="${escapeHtml(m.id)}" ${m.thinkingTranslating ? "disabled" : ""}>
+              ${m.thinkingTranslating ? "翻译中..." : m.thinkingZh ? (m.showThinkingOrig ? "显示中文" : "查看原文") : "译为中文"}
+            </button>
+          </div>
+        `
+        : "";
+
       return `
         <div class="af-turn-assistant ${m.bookmarked ? "bookmarked" : ""}" data-msg-id="${escapeHtml(m.id)}">
           ${
@@ -1256,7 +1494,8 @@ function renderMessages() {
                   </button>
                   <div class="af-work-divider"></div>
                   <div class="af-work-body">
-                    ${m.thinking ? `<div class="af-thought-text">${escapeHtml(m.thinking)}</div>` : ""}
+                    ${thoughtBarHtml}
+                    ${displayedThought ? `<div class="af-thought-text">${escapeHtml(displayedThought)}</div>` : ""}
                     ${stepsHtml ? `<div class="af-step-list">${stepsHtml}</div>` : ""}
                   </div>
                 </div>
@@ -1916,6 +2155,9 @@ function renderComposerPopover() {
             <span class="af-menu-chevron">›</span>
           </button>
           <div class="af-menu-divider"></div>
+          <button class="af-menu-item" data-add-act="screenshot">
+            <span class="af-menu-item-left">${ICONS.camera}<span>截取当前画布画面</span></span>
+          </button>
           <button class="af-menu-item" data-add-act="upload">
             <span class="af-menu-item-left">${ICONS.paperclip}<span>上传图像或文件</span></span>
           </button>
@@ -2677,7 +2919,17 @@ async function sendPrompt(overrideText = null, extraOpts = {}) {
           state.liveSpeed = ev.tokPerSec;
           updateComposerFooter();
         } else if (ev.type === "ai_step_start") {
-          asstMsg.steps.push({ tool: ev.tool, label: ev.label, running: true, ok: true, targetNodeId: ev.targetNodeId });
+          asstMsg.steps.push({
+            tool: ev.tool,
+            label: ev.label,
+            args: ev.args && typeof ev.args === "object" ? ev.args : null,
+            summary: summarizeStepArgs(ev.tool, ev.args),
+            running: true,
+            ok: true,
+            startedAt: Date.now(),
+            targetNodeId: ev.targetNodeId,
+            expanded: false
+          });
           renderMessages();
         } else if (ev.type === "ai_step_progress" && ev.label) {
           const st = [...asstMsg.steps].reverse().find((x) => x.tool === ev.tool && x.running);
@@ -2690,6 +2942,9 @@ async function sendPrompt(overrideText = null, extraOpts = {}) {
           if (st) {
             st.running = false;
             st.ok = ev.ok;
+            st.elapsedMs = st.startedAt ? Math.max(0, Date.now() - st.startedAt) : null;
+            if (ev.result !== undefined) st.resultPreview = formatStepResultPreview(ev.result);
+            if (ev.error) st.error = String(ev.error);
             if (ev.targetNodeId != null) st.targetNodeId = ev.targetNodeId;
           }
           renderMessages();
@@ -2780,6 +3035,9 @@ async function sendPrompt(overrideText = null, extraOpts = {}) {
       saveSessions();
       renderAll();
       dom.messages.scrollTop = dom.messages.scrollHeight;
+      if (state.config?.autoTranslateThought !== false && asstMsg.thinking && !asstMsg.thinkingZh && isMostlyEnglishText(asstMsg.thinking)) {
+        translateMessageThought(asstMsg, true);
+      }
     }
   }
 }
@@ -2841,6 +3099,7 @@ function openSettingsModal() {
   q("#af-set-effort").value = cfg.effort || "medium";
   q("#af-set-ctx-limit").value = cfg.contextLimit || 200000;
   q("#af-set-max-steps").value = cfg.maxToolSteps || 24;
+  q("#af-set-auto-translate-thought").checked = cfg.autoTranslateThought !== false;
   q("#af-set-workspace-access").value = cfg.workspaceAccess || "readwrite";
   const ms = cfg.modelSources || {};
   q("#af-set-hf-endpoint").value = ms.hfEndpoint || "https://huggingface.co";
@@ -3372,6 +3631,10 @@ function bindEvents() {
       } else if (act === "skills") {
         state.activePopover = "skills";
         renderComposerPopover();
+      } else if (act === "screenshot") {
+        state.activePopover = null;
+        renderComposerPopover();
+        await attachCanvasScreenshot();
       } else if (act === "upload") {
         state.activePopover = null;
         renderComposerPopover();
@@ -3546,7 +3809,38 @@ function bindEvents() {
     }
     const focusEl = e.target.closest("[data-focus-node]");
     if (focusEl) {
+      e.stopPropagation();
       focusNodeOnCanvas(focusEl.dataset.focusNode);
+      return;
+    }
+    const stepToggle = e.target.closest("[data-toggle-step-msg]");
+    if (stepToggle) {
+      e.stopPropagation();
+      const mid = stepToggle.dataset.toggleStepMsg;
+      const sIdx = Number(stepToggle.dataset.toggleStepIdx);
+      const session = getActiveSession();
+      const msg = (session.messages || []).find((m) => m.id === mid);
+      const st = msg?.steps?.[sIdx];
+      if (st) {
+        st.expanded = !st.expanded;
+        renderMessages();
+      }
+      return;
+    }
+    const thoughtLangBtn = e.target.closest("[data-toggle-thought-lang]");
+    if (thoughtLangBtn) {
+      e.stopPropagation();
+      const mid = thoughtLangBtn.dataset.toggleThoughtLang;
+      const session = getActiveSession();
+      const msg = (session.messages || []).find((m) => m.id === mid);
+      if (msg) {
+        if (msg.thinkingZh) {
+          msg.showThinkingOrig = !msg.showThinkingOrig;
+          renderMessages();
+        } else {
+          await translateMessageThought(msg, false);
+        }
+      }
       return;
     }
     const btn = e.target.closest("[data-act]");
@@ -3625,6 +3919,7 @@ function bindEvents() {
       effort: q("#af-set-effort").value,
       contextLimit: Number(q("#af-set-ctx-limit").value) || 200000,
       maxToolSteps: Math.max(4, Math.min(100, Number(q("#af-set-max-steps").value) || 24)),
+      autoTranslateThought: Boolean(q("#af-set-auto-translate-thought").checked),
       workspaceAccess: q("#af-set-workspace-access").value,
       proxyUrl: q("#af-set-proxy").value.trim(),
       modelSources: {

@@ -68,7 +68,15 @@ COMFY_TOOLS = [
         "type": "function",
         "function": {
             "name": "get_graph_summary",
-            "description": "读取当前 ComfyUI 原生画布上所有节点 ID、类型、参数值和连线关系。",
+            "description": "读取当前 ComfyUI 原生画布（含当前打开的 Subgraph 子图）上所有节点 ID、类型、参数值、选中状态和连线关系。",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "capture_canvas_screenshot",
+            "description": "截取当前 ComfyUI 画布的实时可视化画面（包含节点排布、连线、红框报错及节点预览图），用于视觉检查画布内容或出图效果。",
             "parameters": {"type": "object", "properties": {}},
         },
     },
@@ -404,6 +412,7 @@ TOOL_LABELS = {
     "search_node_types": "检索已安装节点类型",
     "get_node_info": "查询节点端口与参数定义",
     "get_graph_summary": "读取原生画布节点结构",
+    "capture_canvas_screenshot": "截取当前画布实时画面",
     "load_template_workflow": "在画布搭建标准工作流",
     "add_node": "在画布添加节点",
     "update_node": "修改画布节点参数",
@@ -485,21 +494,255 @@ def format_attachments_text(attachments):
     return "\n".join(lines) if len(lines) > 1 else ""
 
 
+def _resolve_image_attachment_path(att):
+    if not isinstance(att, dict):
+        return ""
+    local_path = str(att.get("localPath") or "").strip()
+    if local_path and os.path.isfile(local_path):
+        return local_path
+
+    comfy_fn = str(att.get("comfyFilename") or "").strip().replace("\\", "/").lstrip("/")
+    if not comfy_fn:
+        return ""
+
+    preferred_type = "input"
+    preview_url = str(att.get("previewUrl") or "")
+    if "?" in preview_url:
+        try:
+            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(preview_url).query)
+            t = (qs.get("type") or [""])[0].strip().lower()
+            if t in ("input", "output", "temp"):
+                preferred_type = t
+        except Exception:
+            pass
+
+    search_types = [preferred_type] + [t for t in ("input", "output", "temp") if t != preferred_type]
+    root = _get_comfy_root()
+    try:
+        import folder_paths as _fp
+    except Exception:
+        _fp = None
+
+    for st in search_types:
+        base_dir = ""
+        if _fp is not None:
+            fn_name = f"get_{st}_directory"
+            if hasattr(_fp, fn_name):
+                try:
+                    base_dir = getattr(_fp, fn_name)() or ""
+                except Exception:
+                    base_dir = ""
+        if not base_dir:
+            base_dir = os.path.join(root, st)
+        cand = os.path.normpath(os.path.join(base_dir, comfy_fn))
+        try:
+            if os.path.commonpath([os.path.abspath(base_dir), os.path.abspath(cand)]) == os.path.abspath(base_dir):
+                if os.path.isfile(cand):
+                    return os.path.abspath(cand)
+        except Exception:
+            continue
+    return ""
+
+
+def _chunk_text_for_translation(text, max_chars=1600):
+    paragraphs = re.split(r"(\n\s*\n)", str(text or ""))
+    chunks = []
+    cur = ""
+    for part in paragraphs:
+        if len(cur) + len(part) <= max_chars:
+            cur += part
+        else:
+            if cur:
+                chunks.append(cur)
+                cur = ""
+            if len(part) <= max_chars:
+                cur = part
+            else:
+                lines = part.splitlines(keepends=True)
+                for ln in lines:
+                    if len(cur) + len(ln) <= max_chars:
+                        cur += ln
+                    else:
+                        if cur:
+                            chunks.append(cur)
+                        cur = ln[:max_chars]
+    if cur:
+        chunks.append(cur)
+    return chunks or [str(text or "")[:max_chars]]
+
+
+async def translate_to_zh(text, proxy_url="", api_cfg=None):
+    raw = str(text or "").strip()
+    if not raw:
+        return {"ok": False, "error": "待翻译内容为空"}
+    clipped = raw[:12000]
+    timeout = aiohttp.ClientTimeout(total=12)
+
+    # 1. Google Translate public endpoint (fast, zero token cost)
+    try:
+        chunks = _chunk_text_for_translation(clipped, max_chars=1600)
+        translated_parts = []
+        async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:
+            for ch in chunks:
+                if not ch.strip():
+                    translated_parts.append(ch)
+                    continue
+                params = {"client": "gtx", "sl": "auto", "tl": "zh-CN", "dt": "t", "q": ch}
+                async with session.get(
+                    "https://translate.googleapis.com/translate_a/single",
+                    params=params,
+                    proxy=proxy_url or None,
+                    headers={"User-Agent": "Mozilla/5.0"},
+                ) as resp:
+                    if resp.status != 200:
+                        raise RuntimeError(f"HTTP {resp.status}")
+                    data = await resp.json(content_type=None)
+                    if not isinstance(data, list) or not data or not isinstance(data[0], list):
+                        raise RuntimeError("unexpected translate payload")
+                    seg = "".join(str(item[0]) for item in data[0] if isinstance(item, list) and item and item[0])
+                    translated_parts.append(seg)
+        result = "".join(translated_parts).strip()
+        if result:
+            return {"ok": True, "translated": result, "provider": "google"}
+    except Exception:
+        pass
+
+    # 2. Fallback: MyMemory public translation API
+    try:
+        chunks = _chunk_text_for_translation(clipped[:4000], max_chars=450)
+        translated_parts = []
+        async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:
+            for ch in chunks:
+                if not ch.strip():
+                    translated_parts.append(ch)
+                    continue
+                params = {"q": ch, "langpair": "en|zh-CN"}
+                async with session.get(
+                    "https://api.mymemory.translated.net/get",
+                    params=params,
+                    proxy=proxy_url or None,
+                    headers={"User-Agent": "ComfyUI-AIChat/1.0"},
+                ) as resp:
+                    if resp.status != 200:
+                        raise RuntimeError(f"HTTP {resp.status}")
+                    data = await resp.json(content_type=None)
+                    t_out = str(((data or {}).get("responseData") or {}).get("translatedText") or "").strip()
+                    if not t_out:
+                        raise RuntimeError("empty mymemory response")
+                    translated_parts.append(t_out)
+        result = "\n".join(translated_parts).strip()
+        if result:
+            return {"ok": True, "translated": result, "provider": "mymemory"}
+    except Exception:
+        pass
+
+    # 3. Fallback: Configured OpenAI-compatible API if available
+    if isinstance(api_cfg, dict) and api_cfg.get("apiKey") and api_cfg.get("provider", "openai-compatible") != "anthropic":
+        try:
+            clean_base = (api_cfg.get("baseUrl") or "https://api.openai.com/v1").rstrip("/")
+            headers = {"Content-Type": "application/json", "Authorization": f"Bearer {api_cfg['apiKey']}"}
+            payload = {
+                "model": api_cfg.get("model") or "gpt-4o-mini",
+                "temperature": 0.1,
+                "messages": [
+                    {"role": "system", "content": "将以下 AI 思考过程准确、自然地翻译为简体中文，保留节点名、文件名和代码术语，只输出译文。"},
+                    {"role": "user", "content": clipped},
+                ],
+            }
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=25), trust_env=True) as session:
+                async with session.post(f"{clean_base}/chat/completions", headers=headers, json=payload, proxy=proxy_url or None) as resp:
+                    if resp.status == 200:
+                        data = await resp.json(content_type=None)
+                        content = (((data or {}).get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+                        if content.strip():
+                            return {"ok": True, "translated": content.strip(), "provider": "api"}
+        except Exception:
+            pass
+
+    return {"ok": False, "error": "翻译服务暂不可用，请检查网络或代理设置"}
+
+
 def _encode_image_attachment(att):
-    local_path = att.get("localPath") or ""
+    local_path = _resolve_image_attachment_path(att)
     if not local_path or not os.path.isfile(local_path):
         return None, None
     try:
-        if os.path.getsize(local_path) > 8 * 1024 * 1024:
+        file_size = os.path.getsize(local_path)
+        if file_size > 20 * 1024 * 1024:
             return None, None
-        with open(local_path, "rb") as f:
-            b64 = base64.b64encode(f.read()).decode("ascii")
-        mime = att.get("mimeType") or "image/png"
+        mime = str(att.get("mimeType") or "").strip().lower()
         if not mime.startswith("image/"):
-            mime = "image/png"
+            ext = os.path.splitext(local_path)[1].lower()
+            mime = {
+                ".jpg": "image/jpeg",
+                ".jpeg": "image/jpeg",
+                ".webp": "image/webp",
+                ".gif": "image/gif",
+                ".bmp": "image/bmp",
+            }.get(ext, "image/png")
+
+        raw_bytes = None
+        if file_size > 2 * 1024 * 1024 or mime == "image/bmp":
+            try:
+                import io
+                from PIL import Image
+                with Image.open(local_path) as im:
+                    if max(im.size) > 2048:
+                        im.thumbnail((2048, 2048))
+                    buf = io.BytesIO()
+                    if im.mode in ("RGBA", "LA", "P") and file_size <= 5 * 1024 * 1024:
+                        im.save(buf, format="PNG", optimize=True)
+                        mime = "image/png"
+                    else:
+                        im.convert("RGB").save(buf, format="JPEG", quality=88, optimize=True)
+                        mime = "image/jpeg"
+                    raw_bytes = buf.getvalue()
+            except Exception:
+                raw_bytes = None
+
+        if raw_bytes is None:
+            if file_size > 8 * 1024 * 1024:
+                return None, None
+            with open(local_path, "rb") as f:
+                raw_bytes = f.read()
+
+        b64 = base64.b64encode(raw_bytes).decode("ascii")
         return mime, b64
     except Exception:
         return None, None
+
+
+def _collect_image_paths(attachments, limit=4):
+    paths = []
+    for att in attachments or []:
+        if not isinstance(att, dict) or att.get("kind") != "image":
+            continue
+        p = _resolve_image_attachment_path(att)
+        if p and p not in paths:
+            paths.append(p)
+        if len(paths) >= limit:
+            break
+    return paths
+
+
+def _build_acp_prompt_blocks(text, attachments=None, limit=4):
+    blocks = [{"type": "text", "text": str(text or "")}]
+    img_atts = [a for a in (attachments or []) if isinstance(a, dict) and a.get("kind") == "image"]
+    for att in img_atts[:limit]:
+        mime, b64 = _encode_image_attachment(att)
+        if not b64:
+            continue
+        blocks.append({"type": "image", "mimeType": mime, "data": b64})
+    return blocks
+
+
+def _extract_tool_image_attachment(tool_res):
+    if not isinstance(tool_res, dict) or not tool_res.get("ok"):
+        return None
+    att = tool_res.get("attachment")
+    if isinstance(att, dict) and att.get("kind") == "image":
+        return att
+    return None
 
 
 def build_multimodal_user_content(text, attachments, provider="openai"):
@@ -529,10 +772,10 @@ def build_system_prompt(is_cli_mode=False, graph_snapshot=None, skills_store=Non
         "工作原则：",
         "1. 搭建或修改工作流前，先调用 list_comfy_models 确认本地真实存在的模型文件名，不确定自定义节点端口时调用 search_node_types / get_node_info。",
         "2. 优先直接修改现有画布节点（update_node / add_node / connect_nodes），让用户肉眼在原生画布上看到实时变化。",
-        "3. 当用户上传或从资源面板拖入图片/媒体时，优先使用附带信息里的 ComfyUI input 文件名（comfyFilename）配置 LoadImage / LoadVideo / LoadAudio 等节点；附带工作流 JSON 时可直接解析并在画布中复现或修改。",
+        "3. 你支持直接查看用户上传/粘贴的截图与图片；当用户让你查看画布视觉效果、节点预览图或排查画面报错时，也可主动调用 capture_canvas_screenshot 截取当前画布画面。若用户希望将图片/媒体接入工作流，优先使用附带信息里的 ComfyUI input 文件名（comfyFilename）配置 LoadImage / LoadVideo / LoadAudio 等节点；附带工作流 JSON 时可直接解析并在画布中复现或修改。",
         "4. 当用户明确要求生成、出图或运行时，调用 queue_prompt 提交执行。",
         "5. 当用户要求创建或保存技能（命令）时，结合用户需求设计好名称、/命令、触发摘要与详细指令，并调用 save_user_skill 工具直接保存。",
-        "6. 使用简洁清晰的简体中文回复，说明对画布做了哪些改动与关键参数（提到节点时使用 #ID 方便用户点击直达画布节点）。",
+        "6. 你的思考过程（thinking / reasoning）与最终回复均请优先使用简洁清晰的简体中文输出，说明对画布做了哪些改动与关键参数（提到节点时使用 #ID 方便用户点击直达画布节点）。",
     ]
 
     if mode == "readwrite":
@@ -575,8 +818,8 @@ def build_system_prompt(is_cli_mode=False, graph_snapshot=None, skills_store=Non
     if graph_snapshot:
         try:
             snap_text = json.dumps(graph_snapshot, ensure_ascii=False)
-            if len(snap_text) > 5000:
-                snap_text = snap_text[:5000] + "...(已截断)"
+            if len(snap_text) > 14000:
+                snap_text = snap_text[:14000] + "...(已截断，可调用 get_graph_summary 查看完整结构)"
             lines.append("")
             lines.append(f"【当前原生画布快照】\n{snap_text}")
         except Exception:
@@ -2686,6 +2929,7 @@ class AgyAcpSession:
         self._rpc_waiters = {}
         self.acp_session_id = None
         self.config_options = []
+        self.supports_image = True
         self.active_turn = None
         self._lock = asyncio.Lock()
 
@@ -2706,6 +2950,11 @@ class AgyAcpSession:
             },
             timeout=20.0,
         )
+        if isinstance(init_res, dict):
+            caps = init_res.get("agentCapabilities") if isinstance(init_res.get("agentCapabilities"), dict) else {}
+            pcaps = caps.get("promptCapabilities") if isinstance(caps.get("promptCapabilities"), dict) else {}
+            if pcaps.get("image") is False:
+                self.supports_image = False
 
         try:
             sess_res = await self._rpc_call(
@@ -2937,12 +3186,19 @@ class AgyAcpSession:
             except Exception:
                 pass
 
-    async def send_turn(self, content, emit, metrics, step=1, timeout=150.0):
+    async def send_turn(self, content, emit, metrics, step=1, timeout=150.0, attachments=None):
         async with self._lock:
             if not self.alive or not self.acp_session_id:
                 raise RuntimeError("AGY ACP 会话未就绪")
             if self.idle_task and not self.idle_task.done():
                 self.idle_task.cancel()
+
+            prompt_blocks = (
+                _build_acp_prompt_blocks(content, attachments)
+                if (self.supports_image and attachments)
+                else [{"type": "text", "text": str(content or "")}]
+            )
+            has_img_blocks = len(prompt_blocks) > 1
 
             self.active_turn = {
                 "emit": emit,
@@ -2954,14 +3210,31 @@ class AgyAcpSession:
             }
             metrics.start_decode()
             try:
-                res = await self._rpc_call(
-                    "session/prompt",
-                    {
-                        "sessionId": self.acp_session_id,
-                        "prompt": [{"type": "text", "text": str(content or "")}],
-                    },
-                    timeout=timeout,
-                )
+                try:
+                    res = await self._rpc_call(
+                        "session/prompt",
+                        {
+                            "sessionId": self.acp_session_id,
+                            "prompt": prompt_blocks,
+                        },
+                        timeout=timeout,
+                    )
+                except RuntimeError as rpc_err:
+                    err_low = str(rpc_err).lower()
+                    if has_img_blocks and ("-32602" in err_low or "image" in err_low or "invalid param" in err_low or "unsupported" in err_low):
+                        self.supports_image = False
+                        self.active_turn["thought_parts"].clear()
+                        self.active_turn["text_parts"].clear()
+                        res = await self._rpc_call(
+                            "session/prompt",
+                            {
+                                "sessionId": self.acp_session_id,
+                                "prompt": [{"type": "text", "text": str(content or "")}],
+                            },
+                            timeout=timeout,
+                        )
+                    else:
+                        raise
                 if isinstance(res, dict) and isinstance(res.get("usage"), dict):
                     metrics.add_usage(res["usage"])
                 text = "".join(self.active_turn["text_parts"]).strip()
@@ -3169,7 +3442,7 @@ class AgyStreamSession:
     async def cancel_active(self):
         await self.close()
 
-    async def send_turn(self, content, emit, metrics, step=1, timeout=120.0):
+    async def send_turn(self, content, emit, metrics, step=1, timeout=120.0, attachments=None):
         async with self._lock:
             if not self.alive or not self.proc or not self.proc.stdin:
                 raise RuntimeError("AGY 常驻进程未就绪")
@@ -3965,7 +4238,7 @@ class ComfyAiChatEngine:
             new_msgs = messages[sess.synced_message_count :]
             snap_note = ""
             if graph_snapshot:
-                snap_text = json.dumps(graph_snapshot, ensure_ascii=False)[:3500]
+                snap_text = json.dumps(graph_snapshot, ensure_ascii=False)[:12000]
                 snap_note = f"\n\n[当前原生画布最新快照]\n{snap_text}"
             next_prompt = (
                 "\n\n".join(
@@ -3978,6 +4251,7 @@ class ComfyAiChatEngine:
             )
 
         injected_steer_count = 0
+        pending_images = [a for a in (attachments or []) if isinstance(a, dict) and a.get("kind") == "image"]
         for step in range(max_steps):
             tag = "常驻复用" if (is_reused or step > 0) else "首次启动"
             await emit(
@@ -3990,7 +4264,11 @@ class ComfyAiChatEngine:
             )
 
             try:
-                thought_raw, body_raw = await sess.send_turn(next_prompt, emit=emit, metrics=metrics, step=step + 1, timeout=150.0)
+                turn_imgs = pending_images
+                pending_images = []
+                thought_raw, body_raw = await sess.send_turn(
+                    next_prompt, emit=emit, metrics=metrics, step=step + 1, timeout=150.0, attachments=turn_imgs
+                )
             except BaseException:
                 await self.reset_session(key)
                 raise
@@ -4016,6 +4294,9 @@ class ComfyAiChatEngine:
             try:
                 for call in calls:
                     tool_res = await self._execute_tool(call["name"], call["arguments"], emit, turn_outputs, session_id=key)
+                    img_att = _extract_tool_image_attachment(tool_res)
+                    if img_att:
+                        pending_images.append(img_att)
                     results_text.append(
                         f'<tool_result name="{call["name"]}">{json.dumps(tool_res, ensure_ascii=False)}</tool_result>'
                     )
@@ -4064,7 +4345,7 @@ class ComfyAiChatEngine:
         await emit({"type": "ai_message", "content": fallback, "thinking": wrapup_thought, "done": True})
         return {"reply": fallback}
 
-    async def _run_single_cli_turn(self, sub_cfg, effort, proxy_url, prompt_text, emit, metrics, step):
+    async def _run_single_cli_turn(self, sub_cfg, effort, proxy_url, prompt_text, emit, metrics, step, image_paths=None):
         engine = sub_cfg.get("engine") or "codex"
         cmd = (sub_cfg.get("command") or engine).strip()
         model = (sub_cfg.get("model") or "").strip()
@@ -4076,6 +4357,9 @@ class ComfyAiChatEngine:
                 args.extend(["-c", f"model_reasoning_effort={effort}"])
             if model:
                 args.extend(["-m", model])
+            for img_p in (image_paths or [])[:4]:
+                if img_p and os.path.isfile(img_p):
+                    args.extend(["-i", img_p])
             args.extend(extra + ["-"])
         elif engine == "claude":
             args = ["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]
@@ -4220,10 +4504,12 @@ class ComfyAiChatEngine:
         turn_outputs = []
         prompt_chars_total = sum(len(str(m.get("content") or "")) for m in messages)
 
+        pending_images = [a for a in (attachments or []) if isinstance(a, dict) and a.get("kind") == "image"]
         for step in range(max_steps):
             await emit({"type": "ai_thinking", "step": step + 1, "mode": "local-cli", "engine": engine.upper()})
+            img_paths = _collect_image_paths(pending_images)
             thought_raw, body_raw = await self._run_single_cli_turn(
-                sub_cfg, effort, proxy_url, "\n\n".join(transcript), emit, metrics, step + 1
+                sub_cfg, effort, proxy_url, "\n\n".join(transcript), emit, metrics, step + 1, image_paths=img_paths
             )
             tag_thought, clean_text = extract_reasoning(body_raw, thought_raw)
             calls = parse_cli_tool_calls(clean_text)
@@ -4241,6 +4527,9 @@ class ComfyAiChatEngine:
             try:
                 for call in calls:
                     tool_res = await self._execute_tool(call["name"], call["arguments"], emit, turn_outputs, session_id=key)
+                    img_att = _extract_tool_image_attachment(tool_res)
+                    if img_att:
+                        pending_images.append(img_att)
                     results_text.append(
                         f'<tool_result name="{call["name"]}">{json.dumps(tool_res, ensure_ascii=False)}</tool_result>'
                     )
@@ -4409,6 +4698,7 @@ class ComfyAiChatEngine:
                     return {"reply": final_text}
 
                 convo.append({"role": "assistant", "content": clean_text or None, "tool_calls": tool_calls})
+                step_images = []
                 if step + 1 < max_steps:
                     self.steerable_sessions.add(key)
                 try:
@@ -4419,11 +4709,25 @@ class ComfyAiChatEngine:
                         except Exception:
                             fn_args = {}
                         tool_res = await self._execute_tool(fn_name, fn_args, emit, turn_outputs, session_id=key)
+                        img_att = _extract_tool_image_attachment(tool_res)
+                        if img_att:
+                            step_images.append(img_att)
                         convo.append(
                             {"role": "tool", "tool_call_id": tc["id"], "content": json.dumps(tool_res, ensure_ascii=False)}
                         )
                 finally:
                     self.steerable_sessions.discard(key)
+                if step_images:
+                    convo.append(
+                        {
+                            "role": "user",
+                            "content": build_multimodal_user_content(
+                                "[以下是刚刚截取的 ComfyUI 画布实时画面，请结合画面继续分析]",
+                                step_images,
+                                provider="openai",
+                            ),
+                        }
+                    )
                 steer_text = self._pop_steering(key)
                 if steer_text:
                     await emit({"type": "ai_steered", "text": steer_text})
@@ -4619,16 +4923,24 @@ class ComfyAiChatEngine:
                 convo.append({"role": "assistant", "content": assistant_blocks})
 
                 result_blocks = []
+                step_images = []
                 if step + 1 < max_steps:
                     self.steerable_sessions.add(key)
                 try:
                     for tu in tool_uses:
                         tool_res = await self._execute_tool(tu["name"], tu["input"], emit, turn_outputs, session_id=key)
+                        img_att = _extract_tool_image_attachment(tool_res)
+                        if img_att:
+                            step_images.append(img_att)
                         result_blocks.append(
                             {"type": "tool_result", "tool_use_id": tu["id"], "content": json.dumps(tool_res, ensure_ascii=False)}
                         )
                 finally:
                     self.steerable_sessions.discard(key)
+                for img_att in step_images[:4]:
+                    mime, b64 = _encode_image_attachment(img_att)
+                    if b64:
+                        result_blocks.append({"type": "image", "source": {"type": "base64", "media_type": mime, "data": b64}})
                 steer_text = self._pop_steering(key)
                 if steer_text:
                     await emit({"type": "ai_steered", "text": steer_text})
