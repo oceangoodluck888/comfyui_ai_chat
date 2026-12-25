@@ -3767,7 +3767,11 @@ class ComfyAiChatEngine:
             effort = overrides.get("effort") or cfg.get("effort") or "medium"
             context_limit = int(cfg.get("contextLimit") or 200000)
             proxy_url = cfg.get("proxyUrl") or ""
-            max_steps = 8
+            try:
+                raw_steps = int(overrides.get("maxToolSteps") or cfg.get("maxToolSteps") or 24)
+            except Exception:
+                raw_steps = 24
+            max_steps = max(4, min(100, raw_steps))
 
             if ai_mode == "local":
                 sub = dict(cfg.get("localSubscription") or {})
@@ -4032,11 +4036,32 @@ class ComfyAiChatEngine:
                 + "\n请根据工具返回结果与用户最新引导继续下一步操作，或直接给出面向用户的最终简体中文回复。"
             )
 
+        wrapup_text = ""
+        wrapup_thought = ""
+        try:
+            await emit(
+                {
+                    "type": "ai_thinking",
+                    "step": max_steps + 1,
+                    "mode": "local-cli",
+                    "engine": f"AGY · {used_proto.upper()} (阶段总结)",
+                }
+            )
+            wrapup_prompt = (
+                next_prompt
+                + f"\n\n[系统提示：已达到本轮最大操作步数上限（{max_steps} 步）。请勿再输出 <tool_call>，直接用简洁的简体中文总结：1）已完成哪些操作；2）还有哪些待继续的步骤，并提示用户回复「继续」即可接着执行。]"
+            )
+            thought_raw, body_raw = await sess.send_turn(wrapup_prompt, emit=emit, metrics=metrics, step=max_steps + 1, timeout=90.0)
+            wrapup_thought, clean_wrap = extract_reasoning(body_raw, thought_raw)
+            wrapup_text = re.sub(r"<tool_call>[\s\S]*?</tool_call>", "", clean_wrap, flags=re.IGNORECASE).strip()
+        except Exception:
+            wrapup_text = ""
+
         sess.synced_message_count = len(messages) + 1 + injected_steer_count
         final_metrics = metrics.finalize(fallback_prompt_chars=prompt_chars_total)
         await emit({"type": "ai_turn_metrics", "metrics": final_metrics, "outputs": turn_outputs})
-        fallback = "已完成本轮最大操作步数，原生画布修改已生效，你可以继续下达指令。"
-        await emit({"type": "ai_message", "content": fallback, "done": True})
+        fallback = wrapup_text or f"已完成本轮最大操作步数（{max_steps} 步），已执行的画布和文件修改均已生效。回复「继续」即可接着完成剩余步骤。"
+        await emit({"type": "ai_message", "content": fallback, "thinking": wrapup_thought, "done": True})
         return {"reply": fallback}
 
     async def _run_single_cli_turn(self, sub_cfg, effort, proxy_url, prompt_text, emit, metrics, step):
@@ -4227,10 +4252,25 @@ class ComfyAiChatEngine:
                 await emit({"type": "ai_steered", "text": steer_text})
                 transcript.append(f"[USER · 运行中实时引导]\n{steer_text}")
 
+        wrapup_text = ""
+        wrapup_thought = ""
+        try:
+            await emit({"type": "ai_thinking", "step": max_steps + 1, "mode": "local-cli", "engine": f"{engine.upper()} (阶段总结)"})
+            transcript.append(
+                f"[SYSTEM · 阶段总结]\n已达到本轮最大操作步数上限（{max_steps} 步）。请勿再输出 <tool_call>，直接用简洁的简体中文总结已完成的操作和剩余待办，并提示用户回复「继续」即可接着执行。"
+            )
+            thought_raw, body_raw = await self._run_single_cli_turn(
+                sub_cfg, effort, proxy_url, "\n\n".join(transcript), emit, metrics, max_steps + 1
+            )
+            wrapup_thought, clean_wrap = extract_reasoning(body_raw, thought_raw)
+            wrapup_text = re.sub(r"<tool_call>[\s\S]*?</tool_call>", "", clean_wrap, flags=re.IGNORECASE).strip()
+        except Exception:
+            wrapup_text = ""
+
         final_metrics = metrics.finalize(fallback_prompt_chars=prompt_chars_total)
         await emit({"type": "ai_turn_metrics", "metrics": final_metrics, "outputs": turn_outputs})
-        fallback = "已完成本轮最大操作步数，请检查原生画布状态。"
-        await emit({"type": "ai_message", "content": fallback, "done": True})
+        fallback = wrapup_text or f"已完成本轮最大操作步数（{max_steps} 步），已执行的修改均已生效。回复「继续」即可接着完成剩余步骤。"
+        await emit({"type": "ai_message", "content": fallback, "thinking": wrapup_thought, "done": True})
         return {"reply": fallback}
 
     async def _run_openai_loop(
@@ -4389,10 +4429,65 @@ class ComfyAiChatEngine:
                     await emit({"type": "ai_steered", "text": steer_text})
                     convo.append({"role": "user", "content": f"[运行中实时引导，请优先按此调整后续操作]\n{steer_text}"})
 
+            wrapup_text = ""
+            wrapup_thought = ""
+            try:
+                await emit({"type": "ai_thinking", "step": max_steps + 1, "mode": "api", "engine": f"{model or 'API'} (阶段总结)"})
+                convo.append(
+                    {
+                        "role": "user",
+                        "content": f"[系统提示：已达到本轮最大工具调用步数上限（{max_steps} 步）。请勿再调用任何工具，直接用简洁的简体中文总结已完成的操作和剩余待办，并提示用户回复「继续」即可接着执行。]",
+                    }
+                )
+                wrap_payload = {
+                    "model": model or "gpt-4o",
+                    "messages": convo,
+                    "temperature": float(temperature if temperature is not None else 0.3),
+                    "stream": True,
+                    "stream_options": {"include_usage": True},
+                }
+                metrics.start_decode()
+                w_text, w_thought = [], []
+                try:
+                    async with session.post(url, headers=headers, json=wrap_payload) as resp:
+                        if resp.status < 400:
+                            async for raw_line in resp.content:
+                                line = raw_line.decode("utf-8", errors="replace").strip()
+                                if not line or not line.startswith("data:"):
+                                    continue
+                                data_str = line[5:].strip()
+                                if data_str == "[DONE]":
+                                    break
+                                try:
+                                    chunk = json.loads(data_str)
+                                except Exception:
+                                    continue
+                                if isinstance(chunk.get("usage"), dict):
+                                    metrics.add_usage(chunk["usage"])
+                                choices = chunk.get("choices") or []
+                                if not choices:
+                                    continue
+                                delta = choices[0].get("delta") or {}
+                                rc = delta.get("reasoning_content") or delta.get("reasoning") or ""
+                                if rc:
+                                    w_thought.append(rc)
+                                    metrics.mark_token(len(rc))
+                                    await emit({"type": "ai_thought_delta", "step": max_steps + 1, "delta": rc})
+                                cc = delta.get("content") or ""
+                                if cc:
+                                    w_text.append(cc)
+                                    metrics.mark_token(len(cc))
+                                    await emit({"type": "ai_text_delta", "step": max_steps + 1, "delta": cc})
+                finally:
+                    metrics.end_decode()
+                wrapup_thought, wrapup_text = extract_reasoning("".join(w_text), "".join(w_thought))
+            except Exception:
+                wrapup_text = ""
+
         final_metrics = metrics.finalize(fallback_prompt_chars=prompt_chars_total)
         await emit({"type": "ai_turn_metrics", "metrics": final_metrics, "outputs": turn_outputs})
-        fallback = "已完成本轮最大工具调用步数，请检查原生画布状态。"
-        await emit({"type": "ai_message", "content": fallback, "done": True})
+        fallback = wrapup_text or f"已完成本轮最大工具调用步数（{max_steps} 步），已执行的修改均已生效。回复「继续」即可接着完成剩余步骤。"
+        await emit({"type": "ai_message", "content": fallback, "thinking": wrapup_thought, "done": True})
         return {"reply": fallback}
 
     async def _run_anthropic_loop(self, api_cfg, effort, context_limit, messages, graph_snapshot, attachments, active_skills, max_steps, emit, session_id="default"):
@@ -4540,8 +4635,69 @@ class ComfyAiChatEngine:
                     result_blocks.append({"type": "text", "text": f"[运行中实时引导，请优先按此调整后续操作]\n{steer_text}"})
                 convo.append({"role": "user", "content": result_blocks})
 
+            wrapup_text = ""
+            wrapup_thought = ""
+            try:
+                await emit({"type": "ai_thinking", "step": max_steps + 1, "mode": "api", "engine": f"{api_cfg.get('model') or 'Anthropic'} (阶段总结)"})
+                if convo and convo[-1].get("role") == "user" and isinstance(convo[-1].get("content"), list):
+                    convo[-1]["content"].append(
+                        {
+                            "type": "text",
+                            "text": f"[系统提示：已达到本轮最大工具调用步数上限（{max_steps} 步）。请勿再调用任何工具，直接用简洁的简体中文总结已完成的操作和剩余待办，并提示用户回复「继续」即可接着执行。]",
+                        }
+                    )
+                else:
+                    convo.append(
+                        {
+                            "role": "user",
+                            "content": f"[系统提示：已达到本轮最大工具调用步数上限（{max_steps} 步）。请勿再调用任何工具，直接用简洁的简体中文总结已完成的操作和剩余待办，并提示用户回复「继续」即可接着执行。]",
+                        }
+                    )
+                wrap_payload = {
+                    "model": api_cfg.get("model") or "claude-3-7-sonnet-20250219",
+                    "max_tokens": 2048,
+                    "system": sys_prompt,
+                    "messages": convo,
+                    "stream": True,
+                }
+                metrics.start_decode()
+                w_text, w_thought = [], []
+                try:
+                    async with session.post(url, headers=headers, json=wrap_payload) as resp:
+                        if resp.status < 400:
+                            async for raw_line in resp.content:
+                                line = raw_line.decode("utf-8", errors="replace").strip()
+                                if not line.startswith("data:"):
+                                    continue
+                                try:
+                                    ev = json.loads(line[5:].strip())
+                                except Exception:
+                                    continue
+                                etype = ev.get("type") or ""
+                                if etype == "message_delta" and isinstance(ev.get("usage"), dict):
+                                    metrics.add_usage(ev["usage"])
+                                elif etype == "content_block_delta":
+                                    delta = ev.get("delta") or {}
+                                    dtype = delta.get("type") or ""
+                                    if dtype == "thinking_delta" and delta.get("thinking"):
+                                        d = delta["thinking"]
+                                        w_thought.append(d)
+                                        metrics.mark_token(len(d))
+                                        await emit({"type": "ai_thought_delta", "step": max_steps + 1, "delta": d})
+                                    elif dtype == "text_delta" and delta.get("text"):
+                                        d = delta["text"]
+                                        w_text.append(d)
+                                        metrics.mark_token(len(d))
+                                        await emit({"type": "ai_text_delta", "step": max_steps + 1, "delta": d})
+                finally:
+                    metrics.end_decode()
+                wrapup_text = "".join(w_text).strip()
+                wrapup_thought = "".join(w_thought).strip()
+            except Exception:
+                wrapup_text = ""
+
         final_metrics = metrics.finalize(fallback_prompt_chars=prompt_chars_total)
         await emit({"type": "ai_turn_metrics", "metrics": final_metrics, "outputs": turn_outputs})
-        fallback = "已完成本轮最大工具调用步数，请检查原生画布状态。"
-        await emit({"type": "ai_message", "content": fallback, "done": True})
+        fallback = wrapup_text or f"已完成本轮最大工具调用步数（{max_steps} 步），已执行的修改均已生效。回复「继续」即可接着完成剩余步骤。"
+        await emit({"type": "ai_message", "content": fallback, "thinking": wrapup_thought, "done": True})
         return {"reply": fallback}

@@ -16,6 +16,7 @@ DEFAULT_CONFIG = {
     "aiMode": "local",
     "effort": "medium",
     "contextLimit": 200000,
+    "maxToolSteps": 24,
     "proxyUrl": "",
     "workspaceAccess": "readwrite",
     "modelSources": {

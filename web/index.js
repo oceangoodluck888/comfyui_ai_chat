@@ -804,6 +804,10 @@ function buildUI() {
         <input id="af-set-ctx-limit" type="number" value="200000" />
       </div>
       <div class="af-field">
+        <label>单轮最大操作步数（防死循环上限，默认 24，范围 4–100）</label>
+        <input id="af-set-max-steps" type="number" min="4" max="100" value="24" />
+      </div>
+      <div class="af-field">
         <label>ComfyUI 安装目录访问权限（修改前自动生成 .bak 备份）</label>
         <select id="af-set-workspace-access">
           <option value="readwrite">读写模式（允许查看、修改、整理文件与确认后下载/安装）</option>
@@ -2836,6 +2840,7 @@ function openSettingsModal() {
   q("#af-set-api-model").value = ap.model || "gpt-4o";
   q("#af-set-effort").value = cfg.effort || "medium";
   q("#af-set-ctx-limit").value = cfg.contextLimit || 200000;
+  q("#af-set-max-steps").value = cfg.maxToolSteps || 24;
   q("#af-set-workspace-access").value = cfg.workspaceAccess || "readwrite";
   const ms = cfg.modelSources || {};
   q("#af-set-hf-endpoint").value = ms.hfEndpoint || "https://huggingface.co";
@@ -3619,6 +3624,7 @@ function bindEvents() {
       aiMode: q("#af-set-mode").value,
       effort: q("#af-set-effort").value,
       contextLimit: Number(q("#af-set-ctx-limit").value) || 200000,
+      maxToolSteps: Math.max(4, Math.min(100, Number(q("#af-set-max-steps").value) || 24)),
       workspaceAccess: q("#af-set-workspace-access").value,
       proxyUrl: q("#af-set-proxy").value.trim(),
       modelSources: {
