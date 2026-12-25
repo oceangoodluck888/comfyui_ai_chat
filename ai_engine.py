@@ -790,7 +790,7 @@ def build_system_prompt(is_cli_mode=False, graph_snapshot=None, skills_store=Non
             "run_comfy_command（在 ComfyUI 目录执行 git/pip/校验等终端命令）。"
             "当用户缺少下载链接或缺失节点仓库地址时，先调用 search_online_models / search_online_nodes 查出真实链接，再直接调用 download_comfy_file / install_comfy_node 弹出对话内确认卡片等待用户确认执行。"
             "若 download_comfy_file 返回 dispatched=true，说明已推送至用户本机外部下载器后台下载，文件尚未落盘，请直接告知已开始后台下载及保存路径，切勿立即假设模型已就绪或直接运行需要该模型的生图任务，并提醒下载完成后按 R 刷新节点定义。"
-            "移动或下载模型后，提醒用户按 R 刷新节点定义。安装插件或修改 .py 后端文件后，提醒用户先保存工作流，再在聊天窗口输入 /restart 确认重启并自动刷新页面。"
+            "安装插件、修改 .py 后端文件或移动/下载模型后，提醒用户按 R 刷新节点定义或重启 ComfyUI。"
         )
     elif mode == "readonly":
         lines.append(

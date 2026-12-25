@@ -4,6 +4,7 @@ import { api } from "../../scripts/api.js";
 const API_PREFIX = "/comfyui_ai_chat";
 const STORAGE_KEY = "comfyui_ai_chat_sessions_v1";
 const RESTART_KEY = "comfyui_ai_chat_restart_v1";
+const ENABLE_CHAT_RESTART = false;
 
 const ICONS = {
   restart: '<svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2 6.4"/><path d="M20 5v6h-6"/></svg>',
@@ -29,6 +30,7 @@ const ICONS = {
   paperclip: '<svg viewBox="0 0 24 24"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>',
   sliders: '<svg viewBox="0 0 24 24"><line x1="4" y1="7" x2="20" y2="7"/><circle cx="9" cy="7" r="2"/><line x1="4" y1="17" x2="20" y2="17"/><circle cx="15" cy="17" r="2"/></svg>',
   camera: '<svg viewBox="0 0 24 24"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>',
+  edit: '<svg viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>',
   sparkle: '<svg viewBox="0 0 24 24"><path d="M12 3l2.2 6.2L20 12l-5.8 2.8L12 21l-2.2-6.2L4 12l5.8-2.8L12 3z"/></svg>'
 };
 
@@ -38,7 +40,7 @@ const SLASH_COMMANDS = [
   { cmd: "/explain", desc: "分析当前画布工作流与可优化点", prompt: "读取并分析当前 ComfyUI 画布上的工作流结构和关键参数，告诉我有没有可以优化的地方" },
   { cmd: "/run", desc: "直接提交当前画布工作流开始生图", prompt: "帮我直接提交当前画布工作流到 ComfyUI 队列开始出图" },
   { cmd: "/compact", desc: "压缩当前会话上下文，释放窗口占用", action: "compact" },
-  { cmd: "/restart", desc: "重启 ComfyUI，服务恢复后自动刷新页面", action: "restart" }
+  ...(ENABLE_CHAT_RESTART ? [{ cmd: "/restart", desc: "重启 ComfyUI，服务恢复后自动刷新页面", action: "restart" }] : [])
 ];
 
 const state = {
@@ -548,10 +550,13 @@ let _saveServerTimer = null;
 function sanitizeSessionsForStorage(list) {
   return (Array.isArray(list) ? list : []).slice(0, 60).map((s) => ({
     ...s,
-    messages: (Array.isArray(s.messages) ? s.messages : []).map((m) => ({
-      ...m,
-      streaming: false
-    }))
+    messages: (Array.isArray(s.messages) ? s.messages : []).map((m) => {
+      const { _translatedOffset, _translatePending, _translateTimer, _translateForceAfter, thinkingTranslating, ...rest } = m;
+      return {
+        ...rest,
+        streaming: false
+      };
+    })
   }));
 }
 
@@ -729,6 +734,8 @@ function buildUI() {
     <header class="af-header">
       <div class="af-header-left">
         <select id="af-session-select" class="af-session-select"></select>
+        <input id="af-session-rename-input" class="af-session-rename-input" type="text" maxlength="60" placeholder="输入对话名称，Enter 保存" style="display:none;" />
+        <button id="af-rename-session" class="af-icon-btn af-rename-btn" title="重命名当前对话" aria-label="重命名当前对话">${ICONS.edit}</button>
         <button id="af-outputs-badge" class="af-pill-badge" style="display:none;" title="查看本会话产出"></button>
       </div>
       <div class="af-header-actions">
@@ -736,7 +743,7 @@ function buildUI() {
         <button id="af-find-btn" class="af-icon-btn" title="会话内查找 (Ctrl+F)">${ICONS.search}</button>
         <button id="af-new-session" class="af-icon-btn" title="新建对话">${ICONS.plus}</button>
         <button id="af-delete-session" class="af-icon-btn" title="删除当前对话">${ICONS.trash}</button>
-        <button id="af-restart-btn" class="af-icon-btn" title="重启 ComfyUI 并刷新页面 (/restart)" aria-label="重启 ComfyUI 并刷新页面">${ICONS.restart}</button>
+        <button id="af-restart-btn" class="af-icon-btn" title="重启 ComfyUI 并刷新页面 (/restart)" aria-label="重启 ComfyUI 并刷新页面" ${ENABLE_CHAT_RESTART ? "" : 'style="display:none;"'}>${ICONS.restart}</button>
         <button id="af-open-settings" class="af-icon-btn" title="设置">${ICONS.settings}</button>
         <button id="af-close-drawer" class="af-icon-btn" title="收起侧边栏">${ICONS.close}</button>
       </div>
@@ -971,6 +978,8 @@ function buildUI() {
     drawer,
     resizeHandle: drawer.querySelector("#af-resize-handle"),
     sessionSelect: drawer.querySelector("#af-session-select"),
+    sessionRenameInput: drawer.querySelector("#af-session-rename-input"),
+    renameSession: drawer.querySelector("#af-rename-session"),
     outputsBadge: drawer.querySelector("#af-outputs-badge"),
     bookmarkFilter: drawer.querySelector("#af-bookmark-filter"),
     findBtn: drawer.querySelector("#af-find-btn"),
@@ -1055,6 +1064,14 @@ function syncWorkspaceLayout(animate = true) {
   _workspaceResizeTimer = setTimeout(() => triggerComfyCanvasResize(), animate ? 240 : 30);
 }
 
+function scrollMessagesToBottom() {
+  if (!dom.messages) return;
+  dom.messages.scrollTop = dom.messages.scrollHeight;
+  requestAnimationFrame(() => {
+    if (dom.messages) dom.messages.scrollTop = dom.messages.scrollHeight;
+  });
+}
+
 function toggleDrawer(force) {
   state.open = typeof force === "boolean" ? force : !state.open;
   dom.drawer.classList.toggle("open", state.open);
@@ -1062,7 +1079,11 @@ function toggleDrawer(force) {
   syncWorkspaceLayout(true);
   if (state.open) {
     renderAll();
-    setTimeout(() => dom.input.focus(), 60);
+    scrollMessagesToBottom();
+    setTimeout(() => {
+      scrollMessagesToBottom();
+      dom.input.focus();
+    }, 60);
   } else {
     hideSkillTooltip();
   }
@@ -1196,8 +1217,113 @@ function formatStepResultPreview(res) {
   return clipStepJson(clone, 4000);
 }
 
+function findCleanTranslateBoundary(raw, startIdx, forceAll = false) {
+  if (forceAll) return raw.length;
+  const pending = raw.slice(startIdx);
+  if (pending.length < 36) return startIdx;
+  const minStep = 24;
+  const lastNl = pending.lastIndexOf("\n");
+  if (lastNl >= minStep) return startIdx + lastNl + 1;
+  let best = -1;
+  const rx = /[.!?。！？；](?:\s|$)/g;
+  let m;
+  while ((m = rx.exec(pending)) !== null) {
+    if (m.index + m[0].length >= minStep) {
+      best = m.index + m[0].length;
+    }
+  }
+  if (best > 0) return startIdx + best;
+  if (pending.length >= 200) {
+    const sp = pending.lastIndexOf(" ");
+    if (sp >= minStep) return startIdx + sp + 1;
+    return raw.length;
+  }
+  return startIdx;
+}
+
+function scheduleStreamingThoughtTranslate(msg, immediate = false) {
+  if (!msg || !msg.thinking || state.config?.autoTranslateThought === false) return;
+  if (msg._translateTimer) {
+    clearTimeout(msg._translateTimer);
+    msg._translateTimer = null;
+  }
+  if (immediate) {
+    pumpStreamingThoughtTranslate(msg, !msg.streaming);
+    return;
+  }
+  msg._translateTimer = setTimeout(() => {
+    msg._translateTimer = null;
+    pumpStreamingThoughtTranslate(msg, !msg.streaming);
+  }, 1100);
+}
+
+async function pumpStreamingThoughtTranslate(msg, forceAll = false) {
+  if (!msg || !msg.thinking) return;
+  if (state.config?.autoTranslateThought === false && msg.streaming) return;
+  if (msg._translatePending) {
+    if (forceAll) msg._translateForceAfter = true;
+    return;
+  }
+  const startIdx = Number.isFinite(msg._translatedOffset) ? msg._translatedOffset : 0;
+  if (startIdx >= msg.thinking.length) {
+    if (!msg.streaming && msg.thinkingZh) saveSessions();
+    return;
+  }
+  if (startIdx === 0 && !isMostlyEnglishText(msg.thinking)) {
+    return;
+  }
+  const endIdx = findCleanTranslateBoundary(msg.thinking, startIdx, forceAll);
+  if (endIdx <= startIdx) return;
+
+  const chunk = msg.thinking.slice(startIdx, endIdx);
+  if (!chunk.trim()) {
+    msg._translatedOffset = endIdx;
+    return;
+  }
+
+  msg._translatePending = true;
+  msg.thinkingTranslating = true;
+  renderMessages();
+  try {
+    const r = await api.fetchApi(`${API_PREFIX}/translate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: chunk })
+    });
+    const data = await r.json();
+    if (data?.ok && data.translated) {
+      const prev = msg.thinkingZh || "";
+      const sep = prev ? (chunk.startsWith("\n") || prev.endsWith("\n") ? "\n" : " ") : "";
+      msg.thinkingZh = prev + sep + data.translated;
+      msg._translatedOffset = endIdx;
+      if (msg.showThinkingOrig == null) msg.showThinkingOrig = false;
+      if (!msg.streaming) saveSessions();
+    }
+  } catch {
+    // ignore transient streaming translate error
+  } finally {
+    msg._translatePending = false;
+    msg.thinkingTranslating = false;
+    renderMessages();
+    if (msg.streaming && dom.messages) {
+      const nearBottom = dom.messages.scrollHeight - dom.messages.scrollTop - dom.messages.clientHeight < 140;
+      if (nearBottom) dom.messages.scrollTop = dom.messages.scrollHeight;
+    }
+    const shouldForce = Boolean(msg._translateForceAfter) || !msg.streaming;
+    msg._translateForceAfter = false;
+    if ((msg._translatedOffset || 0) < (msg.thinking || "").length) {
+      if (shouldForce) {
+        pumpStreamingThoughtTranslate(msg, true);
+      } else {
+        scheduleStreamingThoughtTranslate(msg, false);
+      }
+    }
+  }
+}
+
 async function translateMessageThought(msg, silent = false) {
-  if (!msg || !msg.thinking || msg.thinkingTranslating) return;
+  if (!msg || !msg.thinking || msg.thinkingTranslating || msg._translatePending) return;
+  msg._translatePending = true;
   msg.thinkingTranslating = true;
   renderMessages();
   try {
@@ -1209,6 +1335,7 @@ async function translateMessageThought(msg, silent = false) {
     const data = await r.json();
     if (data?.ok && data.translated) {
       msg.thinkingZh = data.translated;
+      msg._translatedOffset = msg.thinking.length;
       msg.showThinkingOrig = false;
       saveSessions();
     } else if (!silent) {
@@ -1217,6 +1344,7 @@ async function translateMessageThought(msg, silent = false) {
   } catch (err) {
     if (!silent) showToast(`翻译失败：${err?.message || err}`);
   } finally {
+    msg._translatePending = false;
     msg.thinkingTranslating = false;
     renderMessages();
   }
@@ -1468,14 +1596,25 @@ function renderMessages() {
         })
         .join("");
 
-      const showThoughtBar = Boolean(m.thinking) && !m.streaming && (Boolean(m.thinkingZh) || isMostlyEnglishText(m.thinking));
-      const displayedThought = m.thinkingZh && !m.showThinkingOrig ? m.thinkingZh : m.thinking;
+      const showThoughtBar = Boolean(m.thinking) && (Boolean(m.thinkingZh) || isMostlyEnglishText(m.thinking));
+      let displayedThought = m.thinking;
+      if (m.thinkingZh && !m.showThinkingOrig) {
+        const tailOffset = Number.isFinite(m._translatedOffset) ? m._translatedOffset : m.thinking.length;
+        const untranslatedTail = m.streaming && tailOffset < m.thinking.length ? m.thinking.slice(tailOffset).trim() : "";
+        displayedThought = untranslatedTail ? `${m.thinkingZh}\n${untranslatedTail}` : m.thinkingZh;
+      }
       const thoughtBarHtml = showThoughtBar
         ? `
           <div class="af-thought-bar">
-            <span class="af-thought-bar-label">${m.thinkingZh && !m.showThinkingOrig ? "思考过程（中文译文）" : "思考过程（原文）"}</span>
-            <button type="button" class="af-thought-lang-btn" data-toggle-thought-lang="${escapeHtml(m.id)}" ${m.thinkingTranslating ? "disabled" : ""}>
-              ${m.thinkingTranslating ? "翻译中..." : m.thinkingZh ? (m.showThinkingOrig ? "显示中文" : "查看原文") : "译为中文"}
+            <span class="af-thought-bar-label">${
+              m.thinkingZh && !m.showThinkingOrig
+                ? m.streaming
+                  ? "思考过程（实时译为中文）"
+                  : "思考过程（中文译文）"
+                : "思考过程（原文）"
+            }</span>
+            <button type="button" class="af-thought-lang-btn" data-toggle-thought-lang="${escapeHtml(m.id)}" ${m.thinkingTranslating && !m.thinkingZh ? "disabled" : ""}>
+              ${m.thinkingTranslating && !m.thinkingZh ? "翻译中..." : m.thinkingZh ? (m.showThinkingOrig ? "显示中文" : "查看原文") : "译为中文"}
             </button>
           </div>
         `
@@ -2487,6 +2626,7 @@ function applySuggestItem(idx) {
 // 5. Chat Streaming & Actions
 // =========================
 function isRestartCommand(text) {
+  if (!ENABLE_CHAT_RESTART) return false;
   return /^(?:\/restart|(?:请|请帮我|帮我)?重启\s*ComfyUI(?:\s*并?刷新(?:页面|网页)?)?[。！!]?)$/i.test(text.trim());
 }
 
@@ -2553,6 +2693,7 @@ async function restartComfyUI(signal, note, cancel) {
 }
 
 function openRestartDialog() {
+  if (!ENABLE_CHAT_RESTART) return;
   const dialog = dom.restartDialog;
   if (dialog.open) return;
   if (state.isSending || state.uploadingCount) {
@@ -2803,7 +2944,7 @@ async function sendPrompt(overrideText = null, extraOpts = {}) {
   ];
 
   const session = getActiveSession();
-  if (session.messages.length === 0) {
+  if (session.messages.length === 0 && !session.titleCustom) {
     session.title = text.slice(0, 20);
   }
 
@@ -2911,6 +3052,7 @@ async function sendPrompt(overrideText = null, extraOpts = {}) {
           asstMsg.thinking += ev.delta;
           renderMessages();
           dom.messages.scrollTop = dom.messages.scrollHeight;
+          scheduleStreamingThoughtTranslate(asstMsg, false);
         } else if (ev.type === "ai_text_delta" && ev.delta) {
           asstMsg.content += ev.delta;
           renderMessages();
@@ -3034,9 +3176,15 @@ async function sendPrompt(overrideText = null, extraOpts = {}) {
       state.sendingSessionId = null;
       saveSessions();
       renderAll();
-      dom.messages.scrollTop = dom.messages.scrollHeight;
-      if (state.config?.autoTranslateThought !== false && asstMsg.thinking && !asstMsg.thinkingZh && isMostlyEnglishText(asstMsg.thinking)) {
-        translateMessageThought(asstMsg, true);
+      scrollMessagesToBottom();
+      if (state.config?.autoTranslateThought !== false && asstMsg.thinking && isMostlyEnglishText(asstMsg.thinking)) {
+        if (asstMsg._translateTimer) {
+          clearTimeout(asstMsg._translateTimer);
+          asstMsg._translateTimer = null;
+        }
+        if ((asstMsg._translatedOffset || 0) < asstMsg.thinking.length) {
+          pumpStreamingThoughtTranslate(asstMsg, true);
+        }
       }
     }
   }
@@ -3302,7 +3450,51 @@ function bindEvents() {
     state.activePopover = null;
     saveSessions();
     renderAll();
+    scrollMessagesToBottom();
   };
+  let _renamingSession = false;
+  const finishRenameSession = (commit) => {
+    if (!_renamingSession) return;
+    _renamingSession = false;
+    const nextTitle = (dom.sessionRenameInput.value || "").trim().slice(0, 60);
+    dom.sessionRenameInput.style.display = "none";
+    dom.sessionSelect.style.display = "";
+    dom.renameSession.style.display = "";
+    if (commit && nextTitle) {
+      const cur = getActiveSession();
+      if (cur.title !== nextTitle) {
+        cur.title = nextTitle;
+        cur.titleCustom = true;
+        cur.updatedAt = new Date().toISOString();
+        saveSessions(true);
+        renderSessionSelect();
+        showToast(`已重命名对话：${nextTitle}`);
+      }
+    }
+  };
+  dom.renameSession.onclick = () => {
+    const cur = getActiveSession();
+    _renamingSession = true;
+    dom.sessionSelect.style.display = "none";
+    dom.renameSession.style.display = "none";
+    dom.sessionRenameInput.style.display = "inline-block";
+    dom.sessionRenameInput.value = cur.title || "";
+    dom.sessionRenameInput.focus();
+    dom.sessionRenameInput.select();
+  };
+  dom.sessionRenameInput.addEventListener("keydown", (e) => {
+    if (e.isComposing) return;
+    if (e.key === "Enter") {
+      e.preventDefault();
+      finishRenameSession(true);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      finishRenameSession(false);
+    }
+  });
+  dom.sessionRenameInput.addEventListener("blur", () => {
+    finishRenameSession(true);
+  });
   dom.newSession.onclick = () => {
     const s = createSession("新对话");
     state.sessions.unshift(s);
@@ -3324,10 +3516,12 @@ function bindEvents() {
     state.activeSessionId = state.sessions[0].id;
     saveSessions();
     renderAll();
+    scrollMessagesToBottom();
   };
   dom.bookmarkFilter.onclick = () => {
     state.bookmarksOnly = !state.bookmarksOnly;
     renderAll();
+    scrollMessagesToBottom();
   };
   dom.outputsBadge.onclick = (e) => {
     e.stopPropagation();
@@ -3544,6 +3738,7 @@ function bindEvents() {
       state.skillsViewOpen = false;
       state.skillCreatorOpen = false;
       renderSkillsView();
+      scrollMessagesToBottom();
       return;
     }
     if (e.target.closest("#af-open-skill-creator")) {
@@ -3970,6 +4165,7 @@ app.registerExtension({
     }
     await Promise.all([fetchConfig(), fetchSkills(), syncSessionsFromServer()]);
     renderAll();
+    scrollMessagesToBottom();
     restoreRestartDraft();
   }
 });

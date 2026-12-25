@@ -173,6 +173,28 @@ html.af-workspace-resizing .graph-canvas-container {
   background: #1e1e22;
   color: #ececf1;
 }
+.af-rename-btn {
+  width: 24px;
+  height: 24px;
+  flex-shrink: 0;
+  opacity: 0.72;
+}
+.af-rename-btn:hover {
+  opacity: 1;
+}
+.af-session-rename-input {
+  max-width: 210px;
+  min-width: 110px;
+  flex: 1;
+  background: var(--t3-surface-2);
+  color: var(--t3-text);
+  border: 1px solid rgba(96, 165, 250, 0.7);
+  border-radius: 7px;
+  padding: 3px 8px;
+  font-size: 13px;
+  font-weight: 500;
+  outline: none;
+}
 .af-header-actions {
   display: flex;
   align-items: center;
