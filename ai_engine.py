@@ -4,6 +4,7 @@ import fnmatch
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -541,10 +542,11 @@ def build_system_prompt(is_cli_mode=False, graph_snapshot=None, skills_store=Non
             "search_online_nodes（按缺失节点类名或插件名自动反查 ComfyUI-Manager 与 GitHub 仓库地址），"
             "list_comfy_dir / search_comfy_files / read_comfy_file / edit_comfy_file / write_comfy_file（查看与修改代码/配置），"
             "manage_comfy_files（移动/复制/重命名/新建目录/删除任意文件与模型），"
-            "download_comfy_file（流式下载任意大小模型文件到 models/，自动走 HF 镜像/代理/鉴权并支持断点续传），"
+            "download_comfy_file（支持优先调用本机 Gopeed / Aria2 / Motrix / IDM / 自定义命令下载器后台下载，或回退内置流式断点续传下载任意大小模型文件到 models/，自动走 HF 镜像/代理/鉴权），"
             "install_comfy_node（git clone 插件到 custom_nodes/ 并自动用 ComfyUI 内置 Python 安装 requirements.txt），"
             "run_comfy_command（在 ComfyUI 目录执行 git/pip/校验等终端命令）。"
             "当用户缺少下载链接或缺失节点仓库地址时，先调用 search_online_models / search_online_nodes 查出真实链接，再直接调用 download_comfy_file / install_comfy_node 弹出对话内确认卡片等待用户确认执行。"
+            "若 download_comfy_file 返回 dispatched=true，说明已推送至用户本机外部下载器后台下载，文件尚未落盘，请直接告知已开始后台下载及保存路径，切勿立即假设模型已就绪或直接运行需要该模型的生图任务，并提醒下载完成后按 R 刷新节点定义。"
             "移动或下载模型后，提醒用户按 R 刷新节点定义。安装插件或修改 .py 后端文件后，提醒用户先保存工作流，再在聊天窗口输入 /restart 确认重启并自动刷新页面。"
         )
     elif mode == "readonly":
@@ -1354,7 +1356,255 @@ def _build_download_headers(url, model_sources=None, existing=0):
     return headers
 
 
-def _preview_download_comfy_file(args, proxy_url="", model_sources=None):
+def _append_civitai_token_to_url(url, model_sources=None):
+    ms = model_sources if isinstance(model_sources, dict) else {}
+    civ_key = str(ms.get("civitaiApiKey") or "").strip()
+    if not civ_key or "civitai.com" not in url.lower():
+        return url
+    parsed = urllib.parse.urlsplit(url)
+    qs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+    if any(k.lower() == "token" for k, _ in qs):
+        return url
+    qs.append(("token", civ_key))
+    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urllib.parse.urlencode(qs), parsed.fragment))
+
+
+def _find_idm_exe(custom_path=""):
+    raw = str(custom_path or "").strip().strip('"').strip("'")
+    if raw:
+        if os.path.isfile(raw):
+            return os.path.abspath(raw)
+        cand = os.path.join(raw, "IDMan.exe")
+        if os.path.isfile(cand):
+            return os.path.abspath(cand)
+
+    if os.name == "nt":
+        try:
+            import winreg
+            reg_checks = [
+                (winreg.HKEY_CURRENT_USER, r"Software\DownloadManager", "ExePath"),
+                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Internet Download Manager", "ExePath"),
+                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Internet Download Manager", "ExePath"),
+            ]
+            for hive, subkey, val_name in reg_checks:
+                try:
+                    with winreg.OpenKey(hive, subkey) as k:
+                        v, _ = winreg.QueryValueEx(k, val_name)
+                        if isinstance(v, str) and os.path.isfile(v.strip().strip('"')):
+                            return os.path.abspath(v.strip().strip('"'))
+                except OSError:
+                    continue
+            uninstall_roots = [
+                (winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Uninstall"),
+                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+            ]
+            for hive, root_key in uninstall_roots:
+                try:
+                    with winreg.OpenKey(hive, root_key) as rk:
+                        idx = 0
+                        while True:
+                            try:
+                                name = winreg.EnumKey(rk, idx)
+                            except OSError:
+                                break
+                            idx += 1
+                            try:
+                                with winreg.OpenKey(rk, name) as sk:
+                                    disp = ""
+                                    try:
+                                        disp, _ = winreg.QueryValueEx(sk, "DisplayName")
+                                    except OSError:
+                                        pass
+                                    if "internet download manager" not in str(disp).lower() and "idm" not in name.lower():
+                                        continue
+                                    for field in ("InstallLocation", "DisplayIcon"):
+                                        try:
+                                            fv, _ = winreg.QueryValueEx(sk, field)
+                                            fv = str(fv or "").split(",")[0].strip().strip('"')
+                                            if fv.lower().endswith("idman.exe") and os.path.isfile(fv):
+                                                return os.path.abspath(fv)
+                                            if os.path.isdir(fv) and os.path.isfile(os.path.join(fv, "IDMan.exe")):
+                                                return os.path.abspath(os.path.join(fv, "IDMan.exe"))
+                                        except OSError:
+                                            continue
+                            except OSError:
+                                continue
+                except OSError:
+                    continue
+        except Exception:
+            pass
+
+        candidates = []
+        for env_k in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"):
+            base = os.environ.get(env_k)
+            if base:
+                candidates.append(os.path.join(base, "Internet Download Manager", "IDMan.exe"))
+        for drv in ("C:", "D:", "E:", "F:"):
+            candidates.append(os.path.join(drv + "\\", "Internet Download Manager", "IDMan.exe"))
+            candidates.append(os.path.join(drv + "\\", "Program Files (x86)", "Internet Download Manager", "IDMan.exe"))
+            candidates.append(os.path.join(drv + "\\", "Program Files", "Internet Download Manager", "IDMan.exe"))
+            candidates.append(os.path.join(drv + "\\", "IDM", "IDMan.exe"))
+            candidates.append(os.path.join(drv + "\\", "Software", "IDM", "IDMan.exe"))
+        for p in candidates:
+            if os.path.isfile(p):
+                return os.path.abspath(p)
+
+    for exe_name in ("IDMan.exe", "IDMan"):
+        found = shutil.which(exe_name)
+        if found and os.path.isfile(found):
+            return os.path.abspath(found)
+    return ""
+
+
+async def _probe_gopeed_api(api_url="http://127.0.0.1:9999", token="", timeout=1.5):
+    base = str(api_url or "http://127.0.0.1:9999").strip().rstrip("/")
+    if not (base.startswith("http://") or base.startswith("https://")):
+        base = "http://" + base
+    headers = {}
+    clean_tok = str(token or "").strip()
+    if clean_tok:
+        headers["X-Api-Token"] = clean_tok
+    try:
+        client_timeout = aiohttp.ClientTimeout(total=timeout)
+        async with aiohttp.ClientSession(timeout=client_timeout, trust_env=False) as session:
+            async with session.get(f"{base}/api/v1/info", headers=headers) as resp:
+                if resp.status in (401, 403):
+                    return {"available": False, "apiUrl": base, "version": "", "error": "Gopeed API 鉴权失败，请检查 Token"}
+                if resp.status != 200:
+                    return {"available": False, "apiUrl": base, "version": "", "error": f"HTTP {resp.status}"}
+                data = await resp.json(content_type=None)
+                if isinstance(data, dict) and data.get("code", 0) == 0:
+                    info = data.get("data") if isinstance(data.get("data"), dict) else {}
+                    return {"available": True, "apiUrl": base, "version": str(info.get("version") or ""), "error": ""}
+                msg = data.get("message") if isinstance(data, dict) else "响应格式异常"
+                return {"available": False, "apiUrl": base, "version": "", "error": str(msg or "API 返回失败")}
+    except Exception:
+        return {"available": False, "apiUrl": base, "version": "", "error": "未连接（请打开 Gopeed 并在设置→API 中开启接口）"}
+
+
+async def _probe_aria2_rpc(rpc_url="", secret="", timeout=1.5):
+    raw = str(rpc_url or "").strip()
+    if raw:
+        candidates = [raw if raw.startswith(("http://", "https://")) else "http://" + raw]
+    else:
+        candidates = ["http://127.0.0.1:16800/jsonrpc", "http://127.0.0.1:6800/jsonrpc"]
+
+    clean_secret = str(secret or "").strip()
+    params = [f"token:{clean_secret}"] if clean_secret else []
+    payload = {"jsonrpc": "2.0", "id": "comfyui_ai_chat_probe", "method": "aria2.getVersion", "params": params}
+    last_err = "未连接（支持 Motrix 16800 或 Aria2 6800）"
+
+    client_timeout = aiohttp.ClientTimeout(total=timeout)
+    async with aiohttp.ClientSession(timeout=client_timeout, trust_env=False) as session:
+        for cand in candidates:
+            try:
+                async with session.post(cand, json=payload) as resp:
+                    data = await resp.json(content_type=None)
+                    if resp.status == 200 and isinstance(data, dict) and isinstance(data.get("result"), dict):
+                        ver = str(data["result"].get("version") or "")
+                        flavor = "Motrix" if ":16800/" in cand else "Aria2"
+                        return {
+                            "available": True,
+                            "rpcUrl": cand,
+                            "version": ver,
+                            "flavor": flavor,
+                            "error": "",
+                        }
+                    if isinstance(data, dict) and isinstance(data.get("error"), dict):
+                        em = str(data["error"].get("message") or "RPC 鉴权失败")
+                        last_err = f"{em}（请检查 Aria2 Secret）"
+                    else:
+                        last_err = f"HTTP {resp.status}"
+            except Exception:
+                continue
+
+    return {"available": False, "rpcUrl": candidates[0], "version": "", "flavor": "Aria2/Motrix", "error": last_err}
+
+
+def _tokenize_custom_download_cmd(template):
+    raw = str(template or "").strip()
+    if not raw:
+        return []
+    tokens = shlex.split(raw, posix=(os.name != "nt"))
+    if os.name == "nt":
+        cleaned = []
+        for tok in tokens:
+            if len(tok) >= 2 and ((tok[0] == '"' and tok[-1] == '"') or (tok[0] == "'" and tok[-1] == "'")):
+                cleaned.append(tok[1:-1])
+            else:
+                cleaned.append(tok)
+        tokens = cleaned
+    return tokens
+
+
+def _inspect_custom_download_cmd(template):
+    raw = str(template or "").strip()
+    if not raw:
+        return {"available": False, "executable": "", "error": "未配置自定义下载命令模板"}
+    try:
+        tokens = _tokenize_custom_download_cmd(raw)
+    except Exception as e:
+        return {"available": False, "executable": "", "error": f"命令语法错误：{e}"}
+    if not tokens:
+        return {"available": False, "executable": "", "error": "未配置自定义下载命令模板"}
+    exe = tokens[0]
+    resolved = exe if os.path.isfile(exe) else (shutil.which(exe) or "")
+    if not resolved:
+        return {"available": False, "executable": exe, "error": f"未找到可执行程序：{exe}"}
+    return {"available": True, "executable": resolved, "error": ""}
+
+
+async def detect_local_downloaders(downloader_cfg=None):
+    dl = downloader_cfg if isinstance(downloader_cfg, dict) else {}
+    gopeed_info, aria2_info = await asyncio.gather(
+        _probe_gopeed_api(
+            api_url=dl.get("gopeedApiUrl") or "http://127.0.0.1:9999",
+            token=dl.get("gopeedToken") or "",
+        ),
+        _probe_aria2_rpc(
+            rpc_url=dl.get("aria2RpcUrl") or "",
+            secret=dl.get("aria2Secret") or "",
+        ),
+    )
+    idm_exe = _find_idm_exe(dl.get("idmPath") or "")
+    idm_info = {
+        "available": bool(idm_exe),
+        "path": idm_exe,
+        "error": "" if idm_exe else "未自动找到 IDMan.exe（可在设置中手动填写路径）",
+    }
+    custom_info = _inspect_custom_download_cmd(dl.get("customCommand") or "")
+    if gopeed_info["available"]:
+        recommended = "gopeed"
+    elif aria2_info["available"]:
+        recommended = "aria2"
+    elif idm_info["available"]:
+        recommended = "idm"
+    elif custom_info["available"]:
+        recommended = "custom"
+    else:
+        recommended = "builtin"
+    return {
+        "gopeed": gopeed_info,
+        "aria2": aria2_info,
+        "idm": idm_info,
+        "custom": custom_info,
+        "builtin": {"available": True, "label": "内置流式下载"},
+        "recommended": recommended,
+    }
+
+
+def _resolve_effective_downloader(downloader_cfg, detected, override_downloader=""):
+    ov = str(override_downloader or "").strip().lower()
+    if ov in ("gopeed", "aria2", "idm", "custom", "builtin"):
+        return ov
+    mode = str((downloader_cfg or {}).get("mode") or "auto").strip().lower()
+    if mode in ("gopeed", "aria2", "idm", "custom", "builtin"):
+        return mode
+    return str((detected or {}).get("recommended") or "builtin")
+
+
+async def _preview_download_comfy_file(args, proxy_url="", model_sources=None, downloader_cfg=None):
     raw_url = str(args.get("url") or "").strip()
     url = _rewrite_download_url(raw_url, model_sources)
     target_raw = str(args.get("target_path") or "").strip()
@@ -1374,34 +1624,264 @@ def _preview_download_comfy_file(args, proxy_url="", model_sources=None):
         parsed_name = os.path.basename(urllib.parse.unquote(urllib.parse.urlparse(url).path)) or "downloaded_file.bin"
         target_abs = os.path.join(target_abs, parsed_name)
         target_rel = os.path.relpath(target_abs, _get_comfy_root()).replace("\\", "/")
-    warning = ""
+
+    detected = await detect_local_downloaders(downloader_cfg)
+    eff_dl = _resolve_effective_downloader(downloader_cfg, detected)
+    dl_labels = {
+        "gopeed": "Gopeed 本地下载",
+        "aria2": f"{detected['aria2'].get('flavor') or 'Aria2/Motrix'} RPC 下载",
+        "idm": "IDM 本地下载",
+        "custom": "自定义命令下载",
+        "builtin": "内置流式下载",
+    }
+    dl_options = [
+        {
+            "id": "gopeed",
+            "label": "Gopeed",
+            "available": bool(detected["gopeed"]["available"]),
+            "detail": f"已连接 {detected['gopeed']['version']}".strip() if detected["gopeed"]["available"] else "未开启 API",
+        },
+        {
+            "id": "aria2",
+            "label": detected["aria2"].get("flavor") or "Aria2/Motrix",
+            "available": bool(detected["aria2"]["available"]),
+            "detail": f"已连接 {detected['aria2']['version']}".strip() if detected["aria2"]["available"] else "未开启 RPC",
+        },
+        {
+            "id": "idm",
+            "label": "IDM",
+            "available": bool(detected["idm"]["available"]),
+            "detail": "已就绪" if detected["idm"]["available"] else "未检测到路径",
+        },
+    ]
+    if str((downloader_cfg or {}).get("customCommand") or "").strip() or eff_dl == "custom":
+        dl_options.append(
+            {
+                "id": "custom",
+                "label": "自定义命令",
+                "available": bool(detected["custom"]["available"]),
+                "detail": os.path.basename(detected["custom"]["executable"]) if detected["custom"]["available"] else "未就绪",
+            }
+        )
+    dl_options.append(
+        {
+            "id": "builtin",
+            "label": "内置下载",
+            "available": True,
+            "detail": "断点续传",
+        }
+    )
+
+    warnings = []
     if os.path.exists(target_abs) and not overwrite:
-        warning = "目标文件已存在（未开启覆盖，确认后将跳过；如需覆盖请传 overwrite=true）"
+        warnings.append("目标文件已存在（未开启覆盖，确认后将跳过；如需覆盖请传 overwrite=true）")
     part_path = target_abs + ".part"
-    if os.path.exists(part_path):
+    if eff_dl == "builtin" and os.path.exists(part_path):
         part_sz = _format_file_size(os.path.getsize(part_path))
-        warning = (warning + "；" if warning else "") + f"检测到未完成缓存 ({part_sz})，将自动断点续传"
+        warnings.append(f"检测到未完成缓存 ({part_sz})，将自动断点续传")
+    ms = model_sources if isinstance(model_sources, dict) else {}
+    if eff_dl == "idm" and str(ms.get("hfToken") or "").strip() and ("huggingface.co" in url.lower() or "hf-mirror.com" in url.lower()):
+        warnings.append("若该模型为受限仓库需要 HF Token 鉴权，IDM 命令行不支持自定义 Header，建议改选 Gopeed / Aria2 或内置下载")
+    if eff_dl in ("gopeed", "aria2", "idm", "custom") and not detected[eff_dl]["available"]:
+        warnings.append(detected[eff_dl]["error"])
+
+    mode_desc = (
+        f"将调用 {dl_labels.get(eff_dl, eff_dl)} 后台下载（不阻塞对话）"
+        if eff_dl in ("gopeed", "aria2", "idm", "custom")
+        else "内置流式分块下载（支持断点续传）"
+    )
     summary = str(args.get("summary") or f"下载文件到 {target_rel}").strip()
     return {
         "ok": True,
         "summary": summary,
+        "downloader": eff_dl,
+        "downloaderOptions": dl_options,
         "operations": [
             {
                 "index": 1,
                 "action": "download",
-                "actionLabel": "联网下载",
+                "actionLabel": dl_labels.get(eff_dl, "联网下载"),
                 "source": url,
                 "target": target_rel,
                 "size": f"代理: {proxy_url}" if proxy_url else "直连",
                 "overwrite": overwrite,
-                "reason": reason or "流式分块下载（支持断点续传）",
-                "warning": warning,
+                "reason": reason or mode_desc,
+                "warning": "；".join(w for w in warnings if w),
             }
         ],
     }
 
 
-async def _execute_download_comfy_file(args, proxy_url="", emit=None, model_sources=None):
+async def _dispatch_download_aria2(url, target_abs, target_rel, headers, proxy_url="", downloader_cfg=None):
+    dl = downloader_cfg if isinstance(downloader_cfg, dict) else {}
+    probe = await _probe_aria2_rpc(dl.get("aria2RpcUrl") or "", dl.get("aria2Secret") or "")
+    if not probe["available"]:
+        return {
+            "ok": False,
+            "error": f"连接 Aria2/Motrix RPC ({probe['rpcUrl']}) 失败：{probe['error']}。请确认 Motrix 或 Aria2 正在运行。",
+        }
+    os.makedirs(os.path.dirname(target_abs), exist_ok=True)
+    options = {
+        "dir": os.path.dirname(target_abs),
+        "out": os.path.basename(target_abs),
+    }
+    req_headers = [f"{k}: {v}" for k, v in (headers or {}).items() if k.lower() != "range"]
+    if req_headers:
+        options["header"] = req_headers
+    if proxy_url:
+        options["all-proxy"] = proxy_url
+    clean_secret = str(dl.get("aria2Secret") or "").strip()
+    params = ([f"token:{clean_secret}"] if clean_secret else []) + [[url], options]
+    payload = {"jsonrpc": "2.0", "id": f"comfyui_{uuid.uuid4().hex[:8]}", "method": "aria2.addUri", "params": params}
+    try:
+        timeout = aiohttp.ClientTimeout(total=10)
+        async with aiohttp.ClientSession(timeout=timeout, trust_env=False) as session:
+            async with session.post(probe["rpcUrl"], json=payload) as resp:
+                data = await resp.json(content_type=None)
+                if resp.status != 200 or not isinstance(data, dict) or data.get("error"):
+                    err_obj = data.get("error") if isinstance(data, dict) else None
+                    err_msg = (err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)) or f"HTTP {resp.status}"
+                    return {"ok": False, "error": f"推送至 {probe['flavor']} 失败: {err_msg}"}
+                gid = str(data.get("result") or "")
+                return {
+                    "ok": True,
+                    "dispatched": True,
+                    "async_external": True,
+                    "downloader": "aria2",
+                    "task_id": gid,
+                    "path": target_rel,
+                    "abs_path": target_abs,
+                    "message": f"已推送至 {probe['flavor']} 开始后台下载 → {target_rel}（不阻塞当前对话，下载完成后在 ComfyUI 按 R 刷新节点即可使用）",
+                }
+    except Exception as e:
+        return {"ok": False, "error": f"推送至 Aria2/Motrix 失败：{e}"}
+
+
+def _dispatch_download_custom(url, target_abs, target_rel, proxy_url="", downloader_cfg=None, model_sources=None):
+    dl = downloader_cfg if isinstance(downloader_cfg, dict) else {}
+    template = str(dl.get("customCommand") or "").strip()
+    info = _inspect_custom_download_cmd(template)
+    if not info["available"]:
+        return {"ok": False, "error": f"自定义下载命令不可用：{info['error']}"}
+    os.makedirs(os.path.dirname(target_abs), exist_ok=True)
+    final_url = _append_civitai_token_to_url(url, model_sources)
+    headers = _build_download_headers(url, model_sources, existing=0)
+    auth_val = str(headers.get("Authorization") or "")
+    bare_token = auth_val[7:].strip() if auth_val.lower().startswith("bearer ") else auth_val
+    replacements = {
+        "{url}": final_url,
+        "{dir}": os.path.dirname(target_abs),
+        "{filename}": os.path.basename(target_abs),
+        "{path}": target_abs,
+        "{proxy}": str(proxy_url or ""),
+        "{token}": bare_token,
+    }
+    raw_tokens = _tokenize_custom_download_cmd(template)
+    cmd = []
+    for idx, tok in enumerate(raw_tokens):
+        val = info["executable"] if idx == 0 else tok
+        for k, v in replacements.items():
+            if k in val:
+                val = val.replace(k, v)
+        cmd.append(val)
+    try:
+        kwargs = {}
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kwargs)
+        exe_name = os.path.basename(info["executable"])
+        return {
+            "ok": True,
+            "dispatched": True,
+            "async_external": True,
+            "downloader": "custom",
+            "path": target_rel,
+            "abs_path": target_abs,
+            "message": f"已通过自定义命令 ({exe_name}) 启动后台下载 → {target_rel}（不阻塞当前对话，下载完成后在 ComfyUI 按 R 刷新节点即可使用）",
+        }
+    except Exception as e:
+        return {"ok": False, "error": f"启动自定义下载命令失败：{e}"}
+
+
+async def _dispatch_download_gopeed(url, target_abs, target_rel, headers, downloader_cfg=None):
+    dl = downloader_cfg if isinstance(downloader_cfg, dict) else {}
+    base = str(dl.get("gopeedApiUrl") or "http://127.0.0.1:9999").strip().rstrip("/")
+    if not (base.startswith("http://") or base.startswith("https://")):
+        base = "http://" + base
+    api_headers = {"Content-Type": "application/json"}
+    tok = str(dl.get("gopeedToken") or "").strip()
+    if tok:
+        api_headers["X-Api-Token"] = tok
+    req_headers = {k: v for k, v in (headers or {}).items() if k.lower() != "range"}
+    os.makedirs(os.path.dirname(target_abs), exist_ok=True)
+    payload = {
+        "req": {
+            "url": url,
+            "extra": {"header": req_headers},
+        },
+        "opts": {
+            "name": os.path.basename(target_abs),
+            "path": os.path.dirname(target_abs),
+        },
+    }
+    try:
+        timeout = aiohttp.ClientTimeout(total=10)
+        async with aiohttp.ClientSession(timeout=timeout, trust_env=False) as session:
+            async with session.post(f"{base}/api/v1/tasks", headers=api_headers, json=payload) as resp:
+                body = await resp.json(content_type=None)
+                if resp.status != 200 or not isinstance(body, dict) or body.get("code", 0) != 0:
+                    err_msg = (body.get("message") if isinstance(body, dict) else None) or f"HTTP {resp.status}"
+                    return {"ok": False, "error": f"推送至 Gopeed 失败: {err_msg}"}
+                task_id = str(body.get("data") or "")
+                return {
+                    "ok": True,
+                    "dispatched": True,
+                    "async_external": True,
+                    "downloader": "gopeed",
+                    "task_id": task_id,
+                    "path": target_rel,
+                    "abs_path": target_abs,
+                    "message": f"已推送至 Gopeed 开始后台下载 → {target_rel}（不阻塞当前对话，下载完成后在 ComfyUI 按 R 刷新节点即可使用）",
+                }
+    except Exception as e:
+        return {
+            "ok": False,
+            "error": f"连接 Gopeed API ({base}) 失败：{e}。请先打开 Gopeed 并在「设置 → API」中开启接口，或改用 IDM / 内置下载。",
+        }
+
+
+def _dispatch_download_idm(url, target_abs, target_rel, downloader_cfg=None, model_sources=None):
+    dl = downloader_cfg if isinstance(downloader_cfg, dict) else {}
+    idm_exe = _find_idm_exe(dl.get("idmPath") or "")
+    if not idm_exe:
+        return {
+            "ok": False,
+            "error": "未找到 IDMan.exe，请在插件设置中填写 IDM 安装路径，或改用 Gopeed / 内置下载。",
+        }
+    os.makedirs(os.path.dirname(target_abs), exist_ok=True)
+    final_url = _append_civitai_token_to_url(url, model_sources)
+    cmd = [idm_exe, "/d", final_url, "/p", os.path.dirname(target_abs), "/f", os.path.basename(target_abs)]
+    if dl.get("idmSilent", True):
+        cmd.append("/n")
+    try:
+        kwargs = {}
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kwargs)
+        return {
+            "ok": True,
+            "dispatched": True,
+            "async_external": True,
+            "downloader": "idm",
+            "path": target_rel,
+            "abs_path": target_abs,
+            "message": f"已推送至 IDM 开始后台下载 → {target_rel}（不阻塞当前对话，下载完成后在 ComfyUI 按 R 刷新节点即可使用）",
+        }
+    except Exception as e:
+        return {"ok": False, "error": f"启动 IDM 失败 ({idm_exe}): {e}"}
+
+
+async def _execute_download_comfy_file(args, proxy_url="", emit=None, model_sources=None, downloader_cfg=None, chosen_downloader=""):
     url = _rewrite_download_url(str(args.get("url") or "").strip(), model_sources)
     target_raw = str(args.get("target_path") or "").strip()
     overwrite = bool(args.get("overwrite"))
@@ -1419,6 +1899,50 @@ async def _execute_download_comfy_file(args, proxy_url="", emit=None, model_sour
             "size_text": _format_file_size(os.path.getsize(target_abs)),
             "message": f"目标文件已存在，已跳过下载: {target_rel}",
         }
+
+    dl_cfg = downloader_cfg if isinstance(downloader_cfg, dict) else {}
+    explicit = str(chosen_downloader or "").strip().lower()
+    cfg_mode = str(dl_cfg.get("mode") or "auto").strip().lower()
+    if explicit in ("gopeed", "aria2", "idm", "custom", "builtin"):
+        eff_dl = explicit
+    elif cfg_mode in ("gopeed", "aria2", "idm", "custom", "builtin"):
+        eff_dl = cfg_mode
+    else:
+        detected = await detect_local_downloaders(dl_cfg)
+        eff_dl = detected["recommended"]
+
+    is_auto_fallback = (not explicit) and (cfg_mode == "auto")
+    if eff_dl == "gopeed":
+        headers = _build_download_headers(url, model_sources, existing=0)
+        res = await _dispatch_download_gopeed(url, target_abs, target_rel, headers, dl_cfg)
+        if res.get("ok") or not is_auto_fallback:
+            return res
+        for fb_fn in (
+            lambda: _dispatch_download_aria2(url, target_abs, target_rel, headers, proxy_url, dl_cfg),
+        ):
+            fb_res = await fb_fn()
+            if fb_res.get("ok"):
+                return fb_res
+        idm_res = _dispatch_download_idm(url, target_abs, target_rel, dl_cfg, model_sources)
+        if idm_res.get("ok"):
+            idm_res["message"] = "Gopeed 未响应，已自动改用 IDM 后台下载 → " + target_rel
+            return idm_res
+    elif eff_dl == "aria2":
+        headers = _build_download_headers(url, model_sources, existing=0)
+        res = await _dispatch_download_aria2(url, target_abs, target_rel, headers, proxy_url, dl_cfg)
+        if res.get("ok") or not is_auto_fallback:
+            return res
+        idm_res = _dispatch_download_idm(url, target_abs, target_rel, dl_cfg, model_sources)
+        if idm_res.get("ok"):
+            return idm_res
+    elif eff_dl == "idm":
+        res = _dispatch_download_idm(url, target_abs, target_rel, dl_cfg, model_sources)
+        if res.get("ok") or not is_auto_fallback:
+            return res
+    elif eff_dl == "custom":
+        res = _dispatch_download_custom(url, target_abs, target_rel, proxy_url, dl_cfg, model_sources)
+        if res.get("ok") or not is_auto_fallback:
+            return res
 
     os.makedirs(os.path.dirname(target_abs), exist_ok=True)
     part_path = target_abs + ".part"
@@ -3109,10 +3633,11 @@ class ComfyAiChatEngine:
                     cfg = self.config_store.get()
                     proxy_url = (cfg.get("proxyUrl") or "").strip()
                     model_sources = cfg.get("modelSources") or {}
+                    downloader_cfg = cfg.get("downloader") or {}
                     if name == "manage_comfy_files":
                         preview = _preview_manage_comfy_files(args)
                     elif name == "download_comfy_file":
-                        preview = _preview_download_comfy_file(args, proxy_url, model_sources)
+                        preview = await _preview_download_comfy_file(args, proxy_url, model_sources, downloader_cfg)
                     elif name == "install_comfy_node":
                         preview = _preview_install_comfy_node(args, proxy_url)
                     elif name == "run_comfy_command":
@@ -3128,15 +3653,18 @@ class ComfyAiChatEngine:
                         fut = loop.create_future()
                         self.pending_tool_futures[call_id] = fut
                         self.pending_confirm_by_session.setdefault(key, set()).add(call_id)
-                        await emit(
-                            {
-                                "type": "tool_confirm_request",
-                                "callId": call_id,
-                                "tool": name,
-                                "summary": preview["summary"],
-                                "operations": preview["operations"],
-                            }
-                        )
+                        confirm_ev = {
+                            "type": "tool_confirm_request",
+                            "callId": call_id,
+                            "tool": name,
+                            "summary": preview["summary"],
+                            "operations": preview["operations"],
+                        }
+                        if preview.get("downloader"):
+                            confirm_ev["downloader"] = preview["downloader"]
+                        if preview.get("downloaderOptions"):
+                            confirm_ev["downloaderOptions"] = preview["downloaderOptions"]
+                        await emit(confirm_ev)
                         try:
                             decision = await asyncio.wait_for(fut, timeout=300.0)
                         except asyncio.TimeoutError:
@@ -3156,7 +3684,10 @@ class ComfyAiChatEngine:
                             if name == "manage_comfy_files":
                                 result = _execute_manage_comfy_files(args)
                             elif name == "download_comfy_file":
-                                result = await _execute_download_comfy_file(args, proxy_url, emit, model_sources)
+                                chosen_dl = str(decision.get("downloader") or "").strip() if isinstance(decision, dict) else ""
+                                result = await _execute_download_comfy_file(
+                                    args, proxy_url, emit, model_sources, downloader_cfg, chosen_downloader=chosen_dl
+                                )
                             elif name == "install_comfy_node":
                                 result = await _execute_install_comfy_node(args, proxy_url, emit)
                             elif name == "run_comfy_command":

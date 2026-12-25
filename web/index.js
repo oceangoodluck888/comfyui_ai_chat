@@ -830,6 +830,44 @@ function buildUI() {
         <label>自定义模型站点 / 清单链接（可选，每行一个）</label>
         <textarea id="af-set-custom-mirrors" rows="3" placeholder="例如自定义 HF 镜像站、私有模型库或 model-list.json 链接，每行一个" style="width:100%;background:var(--t3-surface-2);color:var(--t3-text);border:1px solid var(--t3-border-strong);border-radius:8px;padding:7px 9px;font-size:12px;font-family:var(--t3-mono);resize:vertical;"></textarea>
       </div>
+      <div class="af-field">
+        <label>模型下载器（自动优先调用本机 Gopeed / Aria2·Motrix / IDM / 自定义命令）</label>
+        <div class="af-input-row">
+          <select id="af-set-dl-mode">
+            <option value="auto">自动选择（推荐：Gopeed → Aria2/Motrix → IDM → 自定义 → 内置）</option>
+            <option value="gopeed">Gopeed（本地 HTTP API）</option>
+            <option value="aria2">Aria2 / Motrix（通用 JSON-RPC）</option>
+            <option value="idm">IDM（Internet Download Manager）</option>
+            <option value="custom">自定义命令模板（任意 CLI 下载器）</option>
+            <option value="builtin">内置流式下载（断点续传）</option>
+          </select>
+          <button id="af-set-dl-detect" type="button" class="af-fetch-btn">检测本机</button>
+        </div>
+        <div id="af-set-dl-hint" class="af-field-hint"></div>
+      </div>
+      <div class="af-field">
+        <label>Gopeed API 地址与 Token（需在 Gopeed 设置 → API 开启，默认 127.0.0.1:9999）</label>
+        <div class="af-input-row">
+          <input id="af-set-gopeed-url" type="text" placeholder="http://127.0.0.1:9999" />
+          <input id="af-set-gopeed-token" type="password" placeholder="API Token（可选）" style="max-width:155px;" />
+        </div>
+      </div>
+      <div class="af-field">
+        <label>Aria2 / Motrix RPC 地址与密钥（留空自动探测 Motrix 16800 与 Aria2 6800）</label>
+        <div class="af-input-row">
+          <input id="af-set-aria2-url" type="text" placeholder="留空自动探测，或填 http://127.0.0.1:6800/jsonrpc" />
+          <input id="af-set-aria2-secret" type="password" placeholder="RPC Secret（可选）" style="max-width:155px;" />
+        </div>
+      </div>
+      <div class="af-field">
+        <label>IDM 程序路径（留空自动查找 IDMan.exe）</label>
+        <input id="af-set-idm-path" type="text" placeholder="例如 C:\Program Files (x86)\Internet Download Manager\IDMan.exe" />
+        <label class="af-check-row"><input id="af-set-idm-silent" type="checkbox" checked /><span>IDM 静默开始下载（不弹确认窗 /n）</span></label>
+      </div>
+      <div class="af-field">
+        <label>自定义下载命令模板（支持任意 CLI 下载器，可用占位符：{url} {dir} {filename} {path} {proxy} {token}）</label>
+        <input id="af-set-custom-dl-cmd" type="text" placeholder='例如 aria2c -x16 -s16 -d "{dir}" -o "{filename}" "{url}"' />
+      </div>
       <div class="af-settings-footer">
         <button id="af-set-cancel" class="af-btn-secondary">取消</button>
         <button id="af-set-save" class="af-btn-primary">保存配置</button>
@@ -1142,6 +1180,41 @@ function renderMessages() {
               `;
             })
             .join("");
+          const dlOpts = Array.isArray(ap.downloaderOptions) ? ap.downloaderOptions : [];
+          const selectedDl = ap.downloader || dlOpts.find((o) => o.available)?.id || "builtin";
+          const dlSelectorHtml =
+            ap.tool === "download_comfy_file" && dlOpts.length
+              ? `
+                <div class="af-confirm-dl-row">
+                  <span class="af-confirm-dl-label">下载方式：</span>
+                  <div class="af-confirm-dl-pills">
+                    ${dlOpts
+                      .map(
+                        (opt) => `
+                          <button type="button" class="af-dl-pill ${selectedDl === opt.id ? "active" : ""} ${opt.available ? "" : "unavailable"}" data-confirm-dl-call="${escapeHtml(ap.callId)}" data-confirm-dl="${escapeHtml(opt.id)}" ${st !== "pending" ? "disabled" : ""} title="${escapeHtml(opt.detail || "")}">
+                            <span>${escapeHtml(opt.label)}</span>
+                            ${opt.detail ? `<span class="af-dl-pill-sub">${escapeHtml(opt.detail)}</span>` : ""}
+                          </button>
+                        `
+                      )
+                      .join("")}
+                  </div>
+                </div>
+              `
+              : "";
+          const selectedOpt = dlOpts.find((o) => o.id === selectedDl);
+          const approveLabel =
+            ap.tool === "download_comfy_file" && dlOpts.length
+              ? selectedDl === "gopeed"
+                ? "用 Gopeed 下载"
+                : selectedDl === "aria2"
+                ? `用 ${selectedOpt?.label || "Aria2/Motrix"} 下载`
+                : selectedDl === "idm"
+                ? "用 IDM 下载"
+                : selectedDl === "custom"
+                ? "用自定义命令下载"
+                : "用内置方式下载"
+              : "确认执行";
           return `
             <div class="af-confirm-card ${st}">
               <div class="af-confirm-head">
@@ -1150,11 +1223,12 @@ function renderMessages() {
               </div>
               <div class="af-confirm-summary">${escapeHtml(ap.summary || "文件操作确认")}</div>
               <div class="af-confirm-ops">${opsHtml}</div>
+              ${dlSelectorHtml}
               ${
                 st === "pending"
                   ? `
                     <div class="af-confirm-actions">
-                      <button type="button" class="af-confirm-btn approve" data-confirm-call="${escapeHtml(ap.callId)}" data-confirm-ok="1">确认执行</button>
+                      <button type="button" class="af-confirm-btn approve" data-confirm-call="${escapeHtml(ap.callId)}" data-confirm-ok="1">${approveLabel}</button>
                       <button type="button" class="af-confirm-btn reject" data-confirm-call="${escapeHtml(ap.callId)}" data-confirm-ok="0">取消</button>
                     </div>
                   `
@@ -2633,6 +2707,8 @@ async function sendPrompt(overrideText = null, extraOpts = {}) {
             tool: ev.tool,
             summary: ev.summary || "请确认以下文件操作",
             operations: Array.isArray(ev.operations) ? ev.operations : [],
+            downloader: ev.downloader || "",
+            downloaderOptions: Array.isArray(ev.downloaderOptions) ? ev.downloaderOptions : [],
             status: "pending"
           });
           renderMessages();
@@ -2766,6 +2842,59 @@ function openSettingsModal() {
   q("#af-set-hf-token").value = ms.hfToken || "";
   q("#af-set-civitai-key").value = ms.civitaiApiKey || "";
   q("#af-set-custom-mirrors").value = Array.isArray(ms.customMirrors) ? ms.customMirrors.join("\n") : "";
+  const dl = cfg.downloader || {};
+  q("#af-set-dl-mode").value = dl.mode || "auto";
+  q("#af-set-gopeed-url").value = dl.gopeedApiUrl || "http://127.0.0.1:9999";
+  q("#af-set-gopeed-token").value = dl.gopeedToken || "";
+  q("#af-set-aria2-url").value = dl.aria2RpcUrl || "";
+  q("#af-set-aria2-secret").value = dl.aria2Secret || "";
+  q("#af-set-idm-path").value = dl.idmPath || "";
+  q("#af-set-idm-silent").checked = dl.idmSilent !== false;
+  q("#af-set-custom-dl-cmd").value = dl.customCommand || "";
+
+  const detectDownloadersInModal = async () => {
+    const btn = q("#af-set-dl-detect");
+    const hint = q("#af-set-dl-hint");
+    btn.disabled = true;
+    btn.textContent = "检测中...";
+    hint.textContent = "正在探测本机 Gopeed / Aria2·Motrix / IDM / 自定义命令...";
+    try {
+      const r = await api.fetchApi(`${API_PREFIX}/detect-downloaders`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mode: q("#af-set-dl-mode").value,
+          gopeedApiUrl: q("#af-set-gopeed-url").value.trim() || "http://127.0.0.1:9999",
+          gopeedToken: q("#af-set-gopeed-token").value.trim(),
+          aria2RpcUrl: q("#af-set-aria2-url").value.trim(),
+          aria2Secret: q("#af-set-aria2-secret").value.trim(),
+          idmPath: q("#af-set-idm-path").value.trim(),
+          customCommand: q("#af-set-custom-dl-cmd").value.trim()
+        })
+      });
+      const res = await r.json();
+      const gp = res.gopeed || {};
+      const a2 = res.aria2 || {};
+      const idm = res.idm || {};
+      const cu = res.custom || {};
+      const parts = [
+        gp.available ? `Gopeed: 已连接${gp.version ? " " + gp.version : ""}` : "Gopeed: 未连接",
+        a2.available ? `${a2.flavor || "Aria2"}: 已连接${a2.version ? " " + a2.version : ""}` : "Aria2/Motrix: 未连接",
+        idm.available ? `IDM: 已找到 (${idm.path})` : "IDM: 未找到"
+      ];
+      if (q("#af-set-custom-dl-cmd").value.trim()) {
+        parts.push(cu.available ? `自定义命令: 就绪 (${cu.executable})` : `自定义命令: ${cu.error || "未就绪"}`);
+      }
+      hint.textContent = parts.join(" ｜ ");
+    } catch (err) {
+      hint.textContent = `检测失败：${err?.message || err}`;
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "检测本机";
+    }
+  };
+  q("#af-set-dl-detect").onclick = () => detectDownloadersInModal();
+  detectDownloadersInModal();
 
   const loadLocalModelsInModal = async (refresh = false) => {
     const btn = q("#af-set-local-fetch");
@@ -3362,23 +3491,41 @@ function bindEvents() {
       }
       return;
     }
+    const confirmDlBtn = e.target.closest("[data-confirm-dl-call]");
+    if (confirmDlBtn) {
+      e.stopPropagation();
+      const callId = confirmDlBtn.dataset.confirmDlCall;
+      const chosen = confirmDlBtn.dataset.confirmDl || "";
+      const session = getActiveSession();
+      for (const m of session.messages || []) {
+        const hit = (m.approvals || []).find((a) => a.callId === callId);
+        if (hit && hit.status === "pending" && chosen) {
+          hit.downloader = chosen;
+        }
+      }
+      renderMessages();
+      return;
+    }
     const confirmBtn = e.target.closest("[data-confirm-call]");
     if (confirmBtn) {
       e.stopPropagation();
       const callId = confirmBtn.dataset.confirmCall;
       const approved = confirmBtn.dataset.confirmOk === "1";
       const session = getActiveSession();
+      let chosenDownloader = "";
       for (const m of session.messages || []) {
         const hit = (m.approvals || []).find((a) => a.callId === callId);
         if (hit && hit.status === "pending") {
           hit.status = approved ? "approved" : "rejected";
+          chosenDownloader = hit.downloader || "";
         }
       }
       renderMessages();
+      const resultPayload = approved && chosenDownloader ? { approved, downloader: chosenDownloader } : { approved };
       await api.fetchApi(`${API_PREFIX}/tool_result`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ callId, result: { approved } })
+        body: JSON.stringify({ callId, result: resultPayload })
       }).catch(() => {});
       return;
     }
@@ -3479,6 +3626,16 @@ function bindEvents() {
         hfToken: q("#af-set-hf-token").value.trim(),
         civitaiApiKey: q("#af-set-civitai-key").value.trim(),
         customMirrors
+      },
+      downloader: {
+        mode: q("#af-set-dl-mode").value || "auto",
+        gopeedApiUrl: q("#af-set-gopeed-url").value.trim() || "http://127.0.0.1:9999",
+        gopeedToken: q("#af-set-gopeed-token").value.trim(),
+        aria2RpcUrl: q("#af-set-aria2-url").value.trim(),
+        aria2Secret: q("#af-set-aria2-secret").value.trim(),
+        idmPath: q("#af-set-idm-path").value.trim(),
+        idmSilent: Boolean(q("#af-set-idm-silent").checked),
+        customCommand: q("#af-set-custom-dl-cmd").value.trim()
       },
       localSubscription: {
         engine: q("#af-set-engine").value,

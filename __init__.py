@@ -16,7 +16,7 @@ except Exception:
 
 from .config_store import ConfigStore
 from .skills_store import SkillsStore
-from .ai_engine import ComfyAiChatEngine, detect_local_clis
+from .ai_engine import ComfyAiChatEngine, detect_local_clis, detect_local_downloaders
 
 NODE_CLASS_MAPPINGS = {}
 NODE_DISPLAY_NAME_MAPPINGS = {}
@@ -135,6 +135,27 @@ def _register_routes():
         data = detect_local_clis()
         data["cachedCatalog"] = _ai_engine.get_cached_catalog()
         return web.json_response(data)
+
+    @routes.get("/comfyui_ai_chat/detect-downloaders")
+    async def detect_downloaders_get(request):
+        dl_cfg = (_config_store.get().get("downloader") or {})
+        data = await detect_local_downloaders(dl_cfg)
+        return web.json_response({"ok": True, **data})
+
+    @routes.post("/comfyui_ai_chat/detect-downloaders")
+    async def detect_downloaders_post(request):
+        body = {}
+        try:
+            body = await request.json()
+        except Exception:
+            pass
+        base_dl = dict(_config_store.get().get("downloader") or {})
+        if isinstance(body, dict):
+            for k in ("mode", "gopeedApiUrl", "gopeedToken", "idmPath", "idmSilent", "aria2RpcUrl", "aria2Secret", "customCommand"):
+                if k in body and body[k] is not None:
+                    base_dl[k] = body[k]
+        data = await detect_local_downloaders(base_dl)
+        return web.json_response({"ok": True, **data})
 
     @routes.post("/comfyui_ai_chat/models")
     async def list_models(request):

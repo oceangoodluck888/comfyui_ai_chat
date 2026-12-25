@@ -24,6 +24,16 @@ DEFAULT_CONFIG = {
         "civitaiApiKey": "",
         "customMirrors": [],
     },
+    "downloader": {
+        "mode": "auto",
+        "gopeedApiUrl": "http://127.0.0.1:9999",
+        "gopeedToken": "",
+        "idmPath": "",
+        "idmSilent": True,
+        "aria2RpcUrl": "",
+        "aria2Secret": "",
+        "customCommand": "",
+    },
     "promptMacros": DEFAULT_PROMPT_MACROS,
     "api": {
         "provider": "openai-compatible",
