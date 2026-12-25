@@ -47,7 +47,9 @@ const state = {
   sessions: [],
   activeSessionId: null,
   isSending: false,
+  sendingSessionId: null,
   abortController: null,
+  pendingCancelPromise: null,
   liveSpeed: null,
   bookmarksOnly: false,
   findOpen: false,
@@ -1430,6 +1432,7 @@ function syncInputBackdrop() {
   const val = dom.input.value || "";
   dom.inputBackdrop.innerHTML = highlightSkillsInText(val) + (val.endsWith("\n") ? " " : "");
   dom.inputBackdrop.scrollTop = dom.input.scrollTop;
+  if (state.isSending) updateComposerFooter();
 }
 
 function showSkillTooltip(skill, rect) {
@@ -1694,6 +1697,7 @@ function renderAttachmentBar() {
   if (!items.length && !state.uploadingCount) {
     dom.attachBar.classList.remove("has-items");
     dom.attachBar.innerHTML = "";
+    if (state.isSending) updateComposerFooter();
     return;
   }
   const chips = items.map((a) => {
@@ -1724,6 +1728,7 @@ function renderAttachmentBar() {
   }
   dom.attachBar.innerHTML = chips.join("");
   dom.attachBar.classList.add("has-items");
+  if (state.isSending) updateComposerFooter();
 }
 
 function renderSkillsView() {
@@ -2317,22 +2322,42 @@ async function runCompactSession() {
 }
 
 async function cancelActiveGeneration() {
-  const session = getActiveSession();
-  try {
-    await api.fetchApi(`${API_PREFIX}/chat/cancel`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ sessionId: session.id })
-    });
-  } catch {
-    // ignore
-  }
-  if (state.abortController) {
+  const sessionId = state.sendingSessionId || getActiveSession().id;
+  const targetAbort = state.abortController;
+  const cancelReq = (async () => {
+    const reqAbort = new AbortController();
+    const timer = setTimeout(() => {
+      try {
+        reqAbort.abort();
+      } catch {
+        // ignore
+      }
+    }, 3000);
     try {
-      state.abortController.abort();
+      await api.fetchApi(`${API_PREFIX}/chat/cancel`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId }),
+        signal: reqAbort.signal
+      });
+    } catch {
+      // ignore
+    } finally {
+      clearTimeout(timer);
+    }
+  })();
+  state.pendingCancelPromise = cancelReq;
+  if (targetAbort && !targetAbort.signal.aborted) {
+    try {
+      targetAbort.abort();
     } catch {
       // ignore
     }
+  }
+  try {
+    await cancelReq;
+  } finally {
+    if (state.pendingCancelPromise === cancelReq) state.pendingCancelPromise = null;
   }
 }
 
@@ -2357,11 +2382,21 @@ async function sendPrompt(overrideText = null, extraOpts = {}) {
     hideSkillTooltip();
     if (!extraOpts.attachments) {
       state.pendingAttachments = [];
-      renderAttachmentsBar();
+      renderAttachmentBar();
     }
     updateComposerFooter();
 
-    const session = getActiveSession();
+    if (state.queuedSteer) {
+      state.queuedSteer = {
+        text: [state.queuedSteer.text, steerText].filter(Boolean).join("\n"),
+        attachments: [...(state.queuedSteer.attachments || []), ...steerAtts]
+      };
+      showToast("已更新待切换的新引导…");
+      return;
+    }
+
+    const session = state.sessions.find((s) => s.id === state.sendingSessionId) || getActiveSession();
+    const activeAsstMsg = [...(session.messages || [])].reverse().find((m) => m.role === "assistant" && m.streaming) || null;
     if (steerText && !steerAtts.length) {
       try {
         const r = await api.fetchApi(`${API_PREFIX}/chat/steer`, {
@@ -2371,7 +2406,7 @@ async function sendPrompt(overrideText = null, extraOpts = {}) {
         });
         const data = await r.json();
         if (data?.ok && data.mode === "injected") {
-          session.messages.push({
+          const steerMsg = {
             id: `u_${Date.now()}_steer`,
             role: "user",
             content: steerText,
@@ -2379,7 +2414,18 @@ async function sendPrompt(overrideText = null, extraOpts = {}) {
             steered: true,
             createdAt: new Date().toISOString(),
             bookmarked: false
-          });
+          };
+          const asstIdx = activeAsstMsg ? session.messages.indexOf(activeAsstMsg) : -1;
+          if (asstIdx >= 0) {
+            if (data.unblockedConfirm && Array.isArray(activeAsstMsg.approvals)) {
+              for (const ap of activeAsstMsg.approvals) {
+                if (ap && ap.status === "pending") ap.status = "rejected";
+              }
+            }
+            session.messages.splice(asstIdx, 0, steerMsg);
+          } else {
+            session.messages.push(steerMsg);
+          }
           session.updatedAt = new Date().toISOString();
           saveSessions();
           renderAll();
@@ -2396,6 +2442,14 @@ async function sendPrompt(overrideText = null, extraOpts = {}) {
     showToast("正在按新引导切换方向…");
     await cancelActiveGeneration();
     return;
+  }
+
+  if (state.pendingCancelPromise) {
+    try {
+      await state.pendingCancelPromise;
+    } catch {
+      // ignore
+    }
   }
 
   let text = (overrideText !== null ? overrideText : dom.input.value).trim();
@@ -2478,6 +2532,7 @@ async function sendPrompt(overrideText = null, extraOpts = {}) {
     state.pendingAttachments = [];
   }
   state.isSending = true;
+  state.sendingSessionId = session.id;
   state.liveSpeed = null;
   state.activePopover = null;
   saveSessions();
@@ -2494,7 +2549,8 @@ async function sendPrompt(overrideText = null, extraOpts = {}) {
     .filter((m) => m.id !== asstMsg.id)
     .map((m) => ({ role: m.role, content: m.content || "" }));
 
-  state.abortController = new AbortController();
+  const abortCtrl = new AbortController();
+  state.abortController = abortCtrl;
 
   try {
     const resp = await api.fetchApi(`${API_PREFIX}/chat`, {
@@ -2507,7 +2563,7 @@ async function sendPrompt(overrideText = null, extraOpts = {}) {
         attachments: attachmentsToSend,
         activeSkills
       }),
-      signal: state.abortController.signal
+      signal: abortCtrl.signal
     });
 
     const reader = resp.body.getReader();
@@ -2606,7 +2662,8 @@ async function sendPrompt(overrideText = null, extraOpts = {}) {
       }
     }
   } catch (err) {
-    if (err?.name !== "AbortError") {
+    const isAborted = err?.name === "AbortError" || abortCtrl.signal.aborted;
+    if (!isAborted) {
       asstMsg.content = `**连接失败**：${err?.message || String(err)}`;
     } else if (!asstMsg.content) {
       asstMsg.content = state.queuedSteer ? "*（已按新引导切换方向）*" : "*（已手动停止生成）*";
@@ -2616,18 +2673,33 @@ async function sendPrompt(overrideText = null, extraOpts = {}) {
     asstMsg.streaming = false;
     asstMsg.workExpanded = false;
     asstMsg.elapsedMs = Date.now() - asstMsg.startedAt;
-    state.isSending = false;
     state.liveSpeed = null;
-    state.abortController = null;
-    saveSessions();
-    renderAll();
-    dom.messages.scrollTop = dom.messages.scrollHeight;
-    if (state.queuedSteer) {
-      const nextSteer = state.queuedSteer;
+    if (state.abortController === abortCtrl) state.abortController = null;
+    const nextSteer = state.queuedSteer;
+    if (nextSteer) {
       state.queuedSteer = null;
-      setTimeout(() => {
-        sendPrompt(nextSteer.text, { attachments: nextSteer.attachments, steered: true });
-      }, 30);
+      saveSessions();
+      renderAll();
+      dom.messages.scrollTop = dom.messages.scrollHeight;
+      const waitCancel = state.pendingCancelPromise;
+      (async () => {
+        if (waitCancel) {
+          try {
+            await waitCancel;
+          } catch {
+            // ignore
+          }
+        }
+        state.isSending = false;
+        state.sendingSessionId = null;
+        await sendPrompt(nextSteer.text, { attachments: nextSteer.attachments, steered: true });
+      })();
+    } else {
+      state.isSending = false;
+      state.sendingSessionId = null;
+      saveSessions();
+      renderAll();
+      dom.messages.scrollTop = dom.messages.scrollHeight;
     }
   }
 }

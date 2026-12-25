@@ -2280,8 +2280,9 @@ class AgyAcpSession:
         try:
             return await asyncio.wait_for(fut, timeout=timeout)
         except asyncio.TimeoutError:
-            self._rpc_waiters.pop(req_id, None)
             raise RuntimeError(f"AGY ACP 请求超时 ({method})")
+        finally:
+            self._rpc_waiters.pop(req_id, None)
 
     async def _read_stderr_loop(self):
         try:
@@ -2708,6 +2709,7 @@ class ComfyAiChatEngine:
         self.skills_store = skills_store
         self.agy_sessions = {}
         self.pending_tool_futures = {}
+        self.pending_confirm_by_session = {}
         self.active_tasks = {}
         self.steering_queues = {}
         self.steerable_sessions = set()
@@ -2927,11 +2929,22 @@ class ComfyAiChatEngine:
             except Exception:
                 pass
 
+    def _resolve_session_confirms(self, session_id, reason):
+        key = str(session_id or "default")
+        call_ids = list(self.pending_confirm_by_session.pop(key, set()))
+        unblocked = False
+        for cid in call_ids:
+            fut = self.pending_tool_futures.pop(cid, None)
+            if fut and not fut.done():
+                fut.set_result({"approved": False, "reason": reason})
+                unblocked = True
+        return unblocked
+
     async def cancel_turn(self, session_id):
         key = str(session_id or "default")
         self.steerable_sessions.discard(key)
         self.steering_queues.pop(key, None)
-        cancelled = False
+        cancelled = self._resolve_session_confirms(key, "已停止本轮生成")
         sess = self.agy_sessions.get(key)
         if sess:
             try:
@@ -2943,6 +2956,12 @@ class ComfyAiChatEngine:
         if task and not task.done():
             task.cancel()
             cancelled = True
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=1.5)
+            except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                pass
+        if sess:
+            await self.reset_session(key)
         return cancelled
 
     async def steer_turn(self, session_id, text):
@@ -2952,15 +2971,20 @@ class ComfyAiChatEngine:
             return {"ok": False, "error": "引导内容为空"}
         if key in self.steerable_sessions:
             self.steering_queues.setdefault(key, []).append(clean)
-            return {"ok": True, "mode": "injected"}
+            unblocked = self._resolve_session_confirms(key, f"用户已通过运行中引导调整方向：{clean[:80]}")
+            return {"ok": True, "mode": "injected", "unblockedConfirm": unblocked}
         return {"ok": True, "mode": "interrupt_and_continue"}
 
-    def _pop_steering(self, session_id):
+    def _pop_steering_items(self, session_id):
         key = str(session_id or "default")
-        items = self.steering_queues.pop(key, None)
+        items = [str(x).strip() for x in (self.steering_queues.pop(key, None) or []) if str(x).strip()]
         if not items:
-            return ""
-        return "\n".join(str(x).strip() for x in items if str(x).strip())
+            return "", 0
+        return "\n".join(items), len(items)
+
+    def _pop_steering(self, session_id):
+        text, _ = self._pop_steering_items(session_id)
+        return text
 
     def _record_output_from_tool(self, turn_outputs, name, args, result):
         if not isinstance(result, dict) or not result.get("ok", True):
@@ -3057,7 +3081,8 @@ class ComfyAiChatEngine:
             pass
         return "readwrite"
 
-    async def _execute_tool(self, name, args, emit, turn_outputs):
+    async def _execute_tool(self, name, args, emit, turn_outputs, session_id="default"):
+        key = str(session_id or "default")
         label = TOOL_LABELS.get(name, f"执行 {name}")
         target_node_id = args.get("node_id") or args.get("to_node")
         await emit({"type": "ai_step_start", "tool": name, "label": label, "args": args, "targetNodeId": target_node_id})
@@ -3102,6 +3127,7 @@ class ComfyAiChatEngine:
                         loop = asyncio.get_running_loop()
                         fut = loop.create_future()
                         self.pending_tool_futures[call_id] = fut
+                        self.pending_confirm_by_session.setdefault(key, set()).add(call_id)
                         await emit(
                             {
                                 "type": "tool_confirm_request",
@@ -3114,8 +3140,14 @@ class ComfyAiChatEngine:
                         try:
                             decision = await asyncio.wait_for(fut, timeout=300.0)
                         except asyncio.TimeoutError:
-                            self.pending_tool_futures.pop(call_id, None)
                             decision = {"approved": False, "reason": "等待确认超时（5 分钟）"}
+                        finally:
+                            self.pending_tool_futures.pop(call_id, None)
+                            s_set = self.pending_confirm_by_session.get(key)
+                            if s_set is not None:
+                                s_set.discard(call_id)
+                                if not s_set:
+                                    self.pending_confirm_by_session.pop(key, None)
                         approved = bool(isinstance(decision, dict) and decision.get("approved"))
                         if not approved:
                             reason = (decision.get("reason") if isinstance(decision, dict) else None) or "用户取消了本次操作"
@@ -3142,8 +3174,9 @@ class ComfyAiChatEngine:
                 try:
                     result = await asyncio.wait_for(fut, timeout=45.0)
                 except asyncio.TimeoutError:
-                    self.pending_tool_futures.pop(call_id, None)
                     result = {"ok": False, "error": "前端原生画布执行超时，请确保 ComfyUI 页面处于打开状态"}
+                finally:
+                    self.pending_tool_futures.pop(call_id, None)
 
             ok = bool(result.get("ok", True)) if isinstance(result, dict) else True
             self._record_output_from_tool(turn_outputs, name, args, result)
@@ -3179,7 +3212,11 @@ class ComfyAiChatEngine:
             emit = _noop
 
         key = str(session_id or "default")
-        self.active_tasks[key] = asyncio.current_task()
+        prev_task = self.active_tasks.get(key)
+        cur_task = asyncio.current_task()
+        if prev_task and prev_task is not cur_task and not prev_task.done():
+            await self.cancel_turn(key)
+        self.active_tasks[key] = cur_task
         overrides = overrides or {}
         attachments = attachments if isinstance(attachments, list) else []
         last_user_text = ""
@@ -3405,6 +3442,7 @@ class ComfyAiChatEngine:
                 + snap_note
             )
 
+        injected_steer_count = 0
         for step in range(max_steps):
             tag = "常驻复用" if (is_reused or step > 0) else "首次启动"
             await emit(
@@ -3418,7 +3456,7 @@ class ComfyAiChatEngine:
 
             try:
                 thought_raw, body_raw = await sess.send_turn(next_prompt, emit=emit, metrics=metrics, step=step + 1, timeout=150.0)
-            except Exception:
+            except BaseException:
                 await self.reset_session(key)
                 raise
 
@@ -3426,7 +3464,7 @@ class ComfyAiChatEngine:
             calls = parse_cli_tool_calls(clean_text)
 
             if not calls:
-                sess.synced_message_count = len(messages) + 1
+                sess.synced_message_count = len(messages) + 1 + injected_steer_count
                 final_text = clean_text or "操作已完成。"
                 final_metrics = metrics.finalize(fallback_prompt_chars=prompt_chars_total)
                 await emit({"type": "ai_turn_metrics", "metrics": final_metrics, "outputs": turn_outputs})
@@ -3438,17 +3476,19 @@ class ComfyAiChatEngine:
                 await emit({"type": "ai_thought_delta", "step": step + 1, "delta": f"\n{narrative}\n"})
 
             results_text = []
-            self.steerable_sessions.add(key)
+            if step + 1 < max_steps:
+                self.steerable_sessions.add(key)
             try:
                 for call in calls:
-                    tool_res = await self._execute_tool(call["name"], call["arguments"], emit, turn_outputs)
+                    tool_res = await self._execute_tool(call["name"], call["arguments"], emit, turn_outputs, session_id=key)
                     results_text.append(
                         f'<tool_result name="{call["name"]}">{json.dumps(tool_res, ensure_ascii=False)}</tool_result>'
                     )
             finally:
                 self.steerable_sessions.discard(key)
 
-            steer_text = self._pop_steering(key)
+            steer_text, steer_count = self._pop_steering_items(key)
+            injected_steer_count += steer_count
             steer_block = ""
             if steer_text:
                 await emit({"type": "ai_steered", "text": steer_text})
@@ -3461,7 +3501,7 @@ class ComfyAiChatEngine:
                 + "\n请根据工具返回结果与用户最新引导继续下一步操作，或直接给出面向用户的最终简体中文回复。"
             )
 
-        sess.synced_message_count = len(messages) + 1
+        sess.synced_message_count = len(messages) + 1 + injected_steer_count
         final_metrics = metrics.finalize(fallback_prompt_chars=prompt_chars_total)
         await emit({"type": "ai_turn_metrics", "metrics": final_metrics, "outputs": turn_outputs})
         fallback = "已完成本轮最大操作步数，原生画布修改已生效，你可以继续下达指令。"
@@ -3579,8 +3619,13 @@ class ComfyAiChatEngine:
 
             await asyncio.wait_for(proc.wait(), timeout=15.0)
             await err_task
+        except asyncio.CancelledError:
+            kill_process_tree(proc)
+            err_task.cancel()
+            raise
         except asyncio.TimeoutError:
             kill_process_tree(proc)
+            err_task.cancel()
             raise RuntimeError(f"本地 CLI ({cmd}) 响应超时")
         finally:
             metrics.end_decode()
@@ -3635,10 +3680,11 @@ class ComfyAiChatEngine:
 
             transcript.append(f"[ASSISTANT]\n{clean_text}")
             results_text = []
-            self.steerable_sessions.add(key)
+            if step + 1 < max_steps:
+                self.steerable_sessions.add(key)
             try:
                 for call in calls:
-                    tool_res = await self._execute_tool(call["name"], call["arguments"], emit, turn_outputs)
+                    tool_res = await self._execute_tool(call["name"], call["arguments"], emit, turn_outputs, session_id=key)
                     results_text.append(
                         f'<tool_result name="{call["name"]}">{json.dumps(tool_res, ensure_ascii=False)}</tool_result>'
                     )
@@ -3792,7 +3838,8 @@ class ComfyAiChatEngine:
                     return {"reply": final_text}
 
                 convo.append({"role": "assistant", "content": clean_text or None, "tool_calls": tool_calls})
-                self.steerable_sessions.add(key)
+                if step + 1 < max_steps:
+                    self.steerable_sessions.add(key)
                 try:
                     for tc in tool_calls:
                         fn_name = tc["function"]["name"]
@@ -3800,7 +3847,7 @@ class ComfyAiChatEngine:
                             fn_args = json.loads(tc["function"].get("arguments") or "{}")
                         except Exception:
                             fn_args = {}
-                        tool_res = await self._execute_tool(fn_name, fn_args, emit, turn_outputs)
+                        tool_res = await self._execute_tool(fn_name, fn_args, emit, turn_outputs, session_id=key)
                         convo.append(
                             {"role": "tool", "tool_call_id": tc["id"], "content": json.dumps(tool_res, ensure_ascii=False)}
                         )
@@ -3946,10 +3993,11 @@ class ComfyAiChatEngine:
                 convo.append({"role": "assistant", "content": assistant_blocks})
 
                 result_blocks = []
-                self.steerable_sessions.add(key)
+                if step + 1 < max_steps:
+                    self.steerable_sessions.add(key)
                 try:
                     for tu in tool_uses:
-                        tool_res = await self._execute_tool(tu["name"], tu["input"], emit, turn_outputs)
+                        tool_res = await self._execute_tool(tu["name"], tu["input"], emit, turn_outputs, session_id=key)
                         result_blocks.append(
                             {"type": "tool_result", "tool_use_id": tu["id"], "content": json.dumps(tool_res, ensure_ascii=False)}
                         )
